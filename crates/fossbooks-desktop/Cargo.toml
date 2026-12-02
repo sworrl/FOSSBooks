@@ -13,6 +13,7 @@ fossbooks-core.workspace = true
 fossbooks-urd.workspace = true
 fossbooks-print.workspace = true
 fossbooks-proto.workspace = true
+fossbooks-db.workspace = true
 fossbooks-ui.workspace = true
 eframe.workspace = true
 egui.workspace = true

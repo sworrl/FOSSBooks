@@ -761,6 +761,7 @@ impl eframe::App for FossBooksApp {
                         }
                         if ui.button("Close Company / Switch Company...").clicked() {
                             self.signed_in_company_user = None;
+                            self.snap.metrics.company_name = "No Company Open".into();
                             self.open_tab(OpenTab::CompanySelect);
                             ui.close_menu();
                         }
@@ -1554,14 +1555,35 @@ impl eframe::App for FossBooksApp {
                                     &pal,
                                 ) {
                                     CompanyStartupAction::OpenedCompany(res) => {
+                                        if let Some(mut new_bridge) =
+                                            self.startup.open_company_bridge(&res)
+                                        {
+                                            new_bridge.set_repaint_ctx(ctx.clone());
+                                            self.bridge = new_bridge;
+                                            self.snap = AppSnapshot::default();
+                                            self.snap.transport = self.bridge.transport_kind();
+                                            self.invoice_form = InvoiceFormState::default();
+                                            self.receive_payments = ReceivePaymentsState::default();
+                                            self.sales_order = SalesOrderState::default();
+                                            self.purchase_order = PurchaseOrderState::default();
+                                            self.bills = BillsState::default();
+                                            self.banking = BankingState::default();
+                                        }
                                         self.signed_in_company_user = Some(res.signed_in_user.clone());
                                         self.snap.status_message = res.message.clone();
+                                        self.snap.live_company_file = res.file_path.clone();
+                                        refresh_all(self.bridge.as_mut());
+                                        self.bridge.snapshot(&mut self.snap);
+                                        self.close_tab(&OpenTab::CompanySelect);
                                         if res.kind == CompanyFileKind::QuickBooksQbw {
                                             self.onboarding.qb_source_path = res.file_path.clone();
+                                            if self.onboarding.company_name.trim().is_empty() {
+                                                self.onboarding.company_name = res.company_name.clone();
+                                            }
+                                            self.open_tab(OpenTab::Onboarding);
+                                        } else {
+                                            self.open_tab(OpenTab::Home);
                                         }
-                                        refresh_all(self.bridge.as_mut());
-                                        self.close_tab(&OpenTab::CompanySelect);
-                                        self.open_tab(OpenTab::Home);
                                     }
                                     CompanyStartupAction::GoCreateCompany => {
                                         self.open_tab(OpenTab::Onboarding);

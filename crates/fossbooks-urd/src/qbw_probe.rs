@@ -1,7 +1,7 @@
 use fossbooks_core::QbwHeaderProbe;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 fn shannon_entropy_bits(bytes: &[u8]) -> f64 {
@@ -21,6 +21,61 @@ fn shannon_entropy_bits(bytes: &[u8]) -> f64 {
         }
     }
     ent
+}
+
+fn has_linear_simple_obfuscation(page: &[u8]) -> bool {
+    if page.len() < 16 {
+        return false;
+    }
+    for stride in [1usize, 2usize] {
+        let mut matches = 0usize;
+        let d0 = page[stride].wrapping_sub(page[0]);
+        if d0 == 0 {
+            continue;
+        }
+        let mut i = stride * 2;
+        while i < 16 {
+            if page[i].wrapping_sub(page[i - stride]) == d0 {
+                matches += 1;
+            }
+            i += stride;
+        }
+        if (stride == 1 && matches >= 8) || (stride == 2 && matches >= 5) {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_local_sql_anywhere_odbc() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        for key in [
+            r"HKLM\SOFTWARE\ODBC\ODBCINST.INI\ODBC Drivers",
+            r"HKLM\SOFTWARE\WOW6432Node\ODBC\ODBCINST.INI\ODBC Drivers",
+        ] {
+            let mut cmd = std::process::Command::new("reg.exe");
+            cmd.args(["query", key]);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    for line in stdout.lines() {
+                        let lower = line.to_ascii_lowercase();
+                        if lower.contains("sql anywhere") || lower.contains("qbodbc") {
+                            let driver_name = line.split("REG_").next().unwrap_or(line).trim();
+                            if !driver_name.is_empty() {
+                                return Some(driver_name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_nd_kv(raw: &str) -> BTreeMap<String, String> {
@@ -187,6 +242,25 @@ pub fn probe_qbw_file(path: &Path) -> Result<QbwHeaderProbe, String> {
             "SQL Anywhere 17 header detected: page_size={guessed_ps}, pages={pages} (~{mb:.1} MB)"
         ));
     }
+    if meta.len() >= (guessed_ps as u64) * 2 && file.seek(SeekFrom::Start(guessed_ps as u64)).is_ok() {
+        let mut page1 = vec![0u8; guessed_ps as usize];
+        if let Ok(n1) = file.read(&mut page1) {
+            page1.truncate(n1);
+            let p1_ent = shannon_entropy_bits(&page1);
+            if has_linear_simple_obfuscation(&page1) {
+                notes.push(format!(
+                    "Page 1 entropy {:.2} bits/byte with linear byte progression: SQL Anywhere Simple Obfuscation (not AES)",
+                    p1_ent
+                ));
+            } else {
+                notes.push(format!("Read-only page 1 entropy: {:.2} bits/byte", p1_ent));
+            }
+        }
+    }
+    match detect_local_sql_anywhere_odbc() {
+        Some(drv) => notes.push(format!("Local ODBC driver available: {drv}")),
+        None => notes.push("No local QB SQL Anywhere ODBC driver installed (direct table decryption uses ODBC or QuickBooks RDS host)".into()),
+    }
     if page_encryption_likely {
         notes.push("High page-0 entropy suggests SQL Anywhere AES page encryption or compressed container".into());
     } else {
@@ -291,6 +365,33 @@ mod tests {
         assert_eq!(rep.nd_file_mode, "Local / Single-User (ServerMode=1)");
         assert!(rep.notes.iter().any(|n| n.contains("pages=626888")));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_page1_simple_obfuscation_read_only() {
+        let dir = std::env::temp_dir().join(format!("fb_qbw_p1_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let qbw = dir.join("obf_sample.qbw");
+        let mut buf = vec![0u8; 8192];
+        buf[6] = 0x69;
+        buf[0x1A..0x1C].copy_from_slice(&12u16.to_le_bytes());
+        buf[0x1C..0x20].copy_from_slice(&2u32.to_le_bytes());
+        // Synthetic Page 1 matching SQL Anywhere Simple Obfuscation stride-2 progression
+        let mut even = 0xF2u8;
+        let mut odd = 0x71u8;
+        for pair in 0..2048 {
+            buf[4096 + pair * 2] = even;
+            buf[4096 + pair * 2 + 1] = odd;
+            even = even.wrapping_sub(2);
+            odd = odd.wrapping_sub(2);
+        }
+        fs::write(&qbw, &buf).unwrap();
+        let rep = probe_qbw_file(&qbw).unwrap();
+        assert!(rep
+            .notes
+            .iter()
+            .any(|n| n.contains("SQL Anywhere Simple Obfuscation")));
         let _ = fs::remove_dir_all(&dir);
     }
 

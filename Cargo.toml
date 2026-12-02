@@ -24,6 +24,7 @@ fossbooks-core = { path = "crates/fossbooks-core" }
 fossbooks-urd = { path = "crates/fossbooks-urd" }
 fossbooks-print = { path = "crates/fossbooks-print" }
 fossbooks-proto = { path = "crates/fossbooks-proto" }
+fossbooks-db = { path = "crates/fossbooks-db" }
 fossbooks-ui = { path = "crates/fossbooks-ui" }
 
 serde = { version = "1", features = ["derive"] }

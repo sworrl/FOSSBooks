@@ -20,6 +20,9 @@ pub trait StartupHandle {
     fn remove_recent(&self, file_path: &str) -> Vec<RecentCompanyEntry>;
     fn unseal_saved_password(&self, sealed: &str) -> String;
     fn browse_company_file(&self) -> Option<String>;
+    fn open_company_bridge(&self, _res: &CompanyOpenResult) -> Option<Box<dyn crate::BackendBridge>> {
+        None
+    }
 }
 
 #[derive(Default)]

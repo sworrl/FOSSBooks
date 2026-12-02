@@ -709,6 +709,9 @@ fn main() -> eframe::Result<()> {
     if let Some(code) = updater::maybe_run_apply_update(&args) {
         std::process::exit(code);
     }
+    if let Some(code) = startup_host::maybe_run_open_file_test(&args) {
+        std::process::exit(code);
+    }
 
     let mut pipe = DEFAULT_PIPE.to_string();
     let mut tcp = DEFAULT_TCP.to_string();
