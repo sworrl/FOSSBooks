@@ -32,10 +32,10 @@ $destDir = Join-Path $DestRoot ("{0}_{1}" -f $Label, $stamp)
 New-Item -ItemType Directory -Force -Path $destDir | Out-Null
 
 $copied = @()
-foreach ($ext in @("", ".ND", ".nd", ".DSN", ".dsn", ".TLG", ".tlg")) {
+foreach ($ext in @("", ".ND", ".DSN", ".TLG")) {
     $cand = "$SourcePath$ext"
     if (Test-Path $cand) {
-        $leaf = Split-Path -Leaf $cand
+        $leaf = (Get-Item $cand).Name
         $dst = Join-Path $destDir $leaf
         Write-Host "Copying read-only: $cand -> $dst"
         Copy-Item -Path $cand -Destination $dst -Force

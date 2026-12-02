@@ -27,14 +27,28 @@ fn parse_nd_kv(raw: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('[') || trimmed.starts_with('#') {
+        if trimmed.is_empty()
+            || trimmed.starts_with('[')
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("//")
+        {
             continue;
         }
         if let Some((k, v)) = trimmed.split_once('=') {
-            map.insert(k.trim().to_string(), v.trim().to_string());
+            map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
     map
+}
+
+fn find_sidecar(base: &str, exts: &[&str]) -> Option<std::path::PathBuf> {
+    for ext in exts {
+        let p = Path::new(&format!("{base}{ext}")).to_path_buf();
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 /// Strictly read-only inspection of page 0 (4,096 bytes) and `.nd` / `.tlg` / `.dsn` sidecars.
@@ -55,8 +69,21 @@ pub fn probe_qbw_file(path: &Path) -> Result<QbwHeaderProbe, String> {
     page0.truncate(n);
 
     let entropy = shannon_entropy_bits(&page0);
-    // SQL Anywhere / Adaptive Server Anywhere page 0 typically has known page sizes (4096 at offset 6..8 or 24..26)
-    // and recognizable low-to-medium entropy when unencrypted vs ~7.9+ bits/byte when AES page-encrypted.
+    // SQL Anywhere 17 page 0 carries `00 00 00 00 00 00 69 00` header bytes, log2(page_size) at offset 0x1A..0x1C,
+    // and total page count at offset 0x1C..0x20. Older/synthetic headers may carry direct page size at 0x06 or 0x18.
+    let sa17_shift = if page0.len() >= 0x20 && page0[0..6] == [0u8; 6] && page0[6] == 0x69 {
+        let shift = u16::from_le_bytes([page0[0x1A], page0[0x1B]]);
+        if (10..=15).contains(&shift) {
+            Some(shift)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let sa17_page_count = sa17_shift
+        .map(|_| u32::from_le_bytes([page0[0x1C], page0[0x1D], page0[0x1E], page0[0x1F]]));
+
     let page_size_le16_a = if page0.len() >= 8 {
         u16::from_le_bytes([page0[6], page0[7]]) as u32
     } else {
@@ -67,7 +94,9 @@ pub fn probe_qbw_file(path: &Path) -> Result<QbwHeaderProbe, String> {
     } else {
         0
     };
-    let guessed_ps = if [2048, 4096, 8192, 16384].contains(&page_size_le16_a) {
+    let guessed_ps = if let Some(shift) = sa17_shift {
+        1u32 << shift
+    } else if [2048, 4096, 8192, 16384].contains(&page_size_le16_a) {
         page_size_le16_a
     } else if [2048, 4096, 8192, 16384].contains(&page_size_le16_b) {
         page_size_le16_b
@@ -76,7 +105,8 @@ pub fn probe_qbw_file(path: &Path) -> Result<QbwHeaderProbe, String> {
     };
 
     let ascii_lossy = String::from_utf8_lossy(&page0);
-    let has_sa_marker = ascii_lossy.contains("SQL Anywhere")
+    let has_sa_marker = sa17_shift.is_some()
+        || ascii_lossy.contains("SQL Anywhere")
         || ascii_lossy.contains("Adaptive Server Anywhere")
         || ascii_lossy.contains("Sybase")
         || ascii_lossy.contains("QuickBooks")
@@ -85,29 +115,10 @@ pub fn probe_qbw_file(path: &Path) -> Result<QbwHeaderProbe, String> {
     let is_sql_anywhere = has_sa_marker || !page_encryption_likely;
 
     let base = path.to_string_lossy().into_owned();
-    let tlg_path = Path::new(&format!("{base}.TLG")).to_path_buf();
-    let tlg_path_lower = Path::new(&format!("{base}.tlg")).to_path_buf();
-    let active_tlg = if tlg_path.exists() {
-        Some(tlg_path)
-    } else if tlg_path_lower.exists() {
-        Some(tlg_path_lower)
-    } else {
-        None
-    };
-
-    let nd_path = Path::new(&format!("{base}.ND")).to_path_buf();
-    let nd_path_lower = Path::new(&format!("{base}.nd")).to_path_buf();
-    let active_nd = if nd_path.exists() {
-        Some(nd_path)
-    } else if nd_path_lower.exists() {
-        Some(nd_path_lower)
-    } else {
-        None
-    };
-
-    let dsn_path = Path::new(&format!("{base}.DSN")).to_path_buf();
-    let dsn_path_lower = Path::new(&format!("{base}.dsn")).to_path_buf();
-    let has_dsn = dsn_path.exists() || dsn_path_lower.exists();
+    let active_tlg = find_sidecar(&base, &[".TLG", ".tlg"]);
+    let active_nd = find_sidecar(&base, &[".ND", ".nd"]);
+    let active_dsn = find_sidecar(&base, &[".DSN", ".dsn"]);
+    let has_dsn = active_dsn.is_some();
 
     let mut nd_kv = BTreeMap::new();
     if let Some(np) = &active_nd {
@@ -115,12 +126,38 @@ pub fn probe_qbw_file(path: &Path) -> Result<QbwHeaderProbe, String> {
             nd_kv = parse_nd_kv(&raw);
         }
     }
+    let mut dsn_kv = BTreeMap::new();
+    if let Some(dp) = &active_dsn {
+        if let Ok(raw) = fs::read_to_string(dp) {
+            dsn_kv = parse_nd_kv(&raw);
+        }
+    }
 
-    let server_ip = nd_kv.get("ServerIP").cloned().unwrap_or_default();
-    let engine_name = nd_kv.get("EngineName").cloned().unwrap_or_default();
-    let db_name = nd_kv.get("DBName").cloned().unwrap_or_default();
-    let server_port = nd_kv.get("ServerPort").cloned().unwrap_or_else(|| "55373".into());
-    let file_mode = nd_kv.get("FileMode").cloned().unwrap_or_default();
+    let server_ip = nd_kv.get("serverip").cloned().unwrap_or_default();
+    let engine_name = nd_kv
+        .get("enginename")
+        .or_else(|| dsn_kv.get("servername"))
+        .cloned()
+        .unwrap_or_default();
+    let db_name = nd_kv
+        .get("dbname")
+        .or_else(|| dsn_kv.get("databasename"))
+        .cloned()
+        .unwrap_or_default();
+    let server_port = nd_kv
+        .get("serverport")
+        .cloned()
+        .unwrap_or_else(|| "55373".into());
+    let file_mode = nd_kv
+        .get("filemode")
+        .cloned()
+        .or_else(|| match nd_kv.get("servermode").map(String::as_str) {
+            Some("1") => Some("Local / Single-User (ServerMode=1)".into()),
+            Some("2") => Some("Multi-User Host (ServerMode=2)".into()),
+            Some(other) => Some(format!("ServerMode={other}")),
+            None => None,
+        })
+        .unwrap_or_default();
 
     let ip_disp = if server_ip.is_empty() { "127.0.0.1" } else { &server_ip };
     let eng_disp = if engine_name.is_empty() { "QB_ENGINE" } else { &engine_name };
@@ -144,6 +181,12 @@ pub fn probe_qbw_file(path: &Path) -> Result<QbwHeaderProbe, String> {
         format!("Read-only page 0 probe ({n} bytes): Shannon entropy {:.2} bits/byte", entropy),
         "Opened strictly with read(true); zero bytes written to .qbw or .tlg".into(),
     ];
+    if let Some(pages) = sa17_page_count {
+        let mb = (pages as f64 * guessed_ps as f64) / (1024.0 * 1024.0);
+        notes.push(format!(
+            "SQL Anywhere 17 header detected: page_size={guessed_ps}, pages={pages} (~{mb:.1} MB)"
+        ));
+    }
     if page_encryption_likely {
         notes.push("High page-0 entropy suggests SQL Anywhere AES page encryption or compressed container".into());
     } else {
@@ -211,5 +254,57 @@ mod tests {
         assert!(rep.connection_string_preview.contains("QB_TEST_ENG"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probes_sa17_header_and_real_nd_dsn_format() {
+        let dir = std::env::temp_dir().join(format!("fb_qbw_sa17_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let qbw = dir.join("enterprise_sample.qbw");
+        let mut page0 = vec![0u8; 4096];
+        page0[6] = 0x69;
+        page0[0x1A..0x1C].copy_from_slice(&12u16.to_le_bytes()); // 1 << 12 = 4096
+        page0[0x1C..0x20].copy_from_slice(&626_888u32.to_le_bytes());
+        fs::write(&qbw, &page0).unwrap();
+
+        fs::write(
+            dir.join("enterprise_sample.qbw.ND"),
+            "// QuickBooks config\n[NetConnect]\nServerIp=127.0.0.1\nEngineName=QB_HOST_34\nServerPort=50383\nServerMode=1\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("enterprise_sample.qbw.DSN"),
+            "// QuickBooks ODBC DSN\n[ODBC]\nDRIVER=QB SQL Anywhere\nServerName=QB_HOST_34\nDatabaseName=00001111222233334444555566667777\n",
+        )
+        .unwrap();
+
+        let rep = probe_qbw_file(&qbw).unwrap();
+        assert!(rep.is_sql_anywhere);
+        assert_eq!(rep.page_size, 4096);
+        assert_eq!(rep.format_version, "SQL Anywhere 17 (QBDBMgrN Engine)");
+        assert!(rep.has_nd);
+        assert!(rep.has_dsn);
+        assert_eq!(rep.nd_server_ip, "127.0.0.1");
+        assert_eq!(rep.nd_engine_name, "QB_HOST_34");
+        assert_eq!(rep.nd_server_port, "50383");
+        assert_eq!(rep.nd_db_name, "00001111222233334444555566667777");
+        assert_eq!(rep.nd_file_mode, "Local / Single-User (ServerMode=1)");
+        assert!(rep.notes.iter().any(|n| n.contains("pages=626888")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probes_optional_env_qbw_read_only() {
+        let Ok(path) = std::env::var("FOSSBOOKS_TEST_QBW") else {
+            return;
+        };
+        let rep = probe_qbw_file(Path::new(&path)).expect("probe FOSSBOOKS_TEST_QBW");
+        println!("{rep:#?}");
+        assert!(rep.is_sql_anywhere);
+        assert_eq!(rep.page_size, 4096);
+        assert!(rep.has_nd);
+        assert!(rep.has_dsn);
+        assert!(rep.has_tlg);
     }
 }

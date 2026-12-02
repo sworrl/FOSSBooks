@@ -85,10 +85,10 @@ fn default_entra_scopes() -> String {
 impl Default for DirectoryConfig {
     fn default() -> Self {
         Self {
-            ad_enabled: true,
-            ad_domain: "jb.local".into(),
+            ad_enabled: false,
+            ad_domain: String::new(),
             ad_dc_host: String::new(),
-            ad_base_dn: "DC=jb,DC=local".into(),
+            ad_base_dn: String::new(),
             entra_enabled: false,
             entra_tenant_id: String::new(),
             entra_client_id: String::new(),
