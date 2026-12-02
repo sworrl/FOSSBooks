@@ -5,7 +5,7 @@ use chrono::Utc;
 use egui::{CornerRadius, RichText, Sense, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 use fossbooks_core::reports::{generate_report, ReportInput, ReportKind};
-use fossbooks_print::{build_report_doc, PrintDoc};
+use fossbooks_print::{build_report_doc_branded, FormBranding, PrintDoc};
 
 pub struct ReportCenterState {
     pub selected: ReportKind,
@@ -33,6 +33,7 @@ pub enum ReportAction {
 pub fn render_report_center(
     ui: &mut egui::Ui,
     state: &mut ReportCenterState,
+    branding: &FormBranding,
     snap: &AppSnapshot,
     bridge: &mut dyn BackendBridge,
     pal: &QbPalette,
@@ -74,7 +75,7 @@ pub fn render_report_center(
 
                 ui.add_space(8.0);
                 if ui.button("Print / PDF Preview...").clicked() {
-                    let doc = build_report_doc(&snap.metrics.company_name, &report);
+                    let doc = build_report_doc_branded(branding, &report);
                     act = ReportAction::PrintPreview(doc);
                 }
                 if ui

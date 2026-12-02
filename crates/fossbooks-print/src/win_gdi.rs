@@ -225,6 +225,70 @@ pub fn print_doc_win32(doc: &PrintDoc, printer_name: &str, copies: u16) -> Resul
                             DeleteObject(font);
                         }
                     }
+                    DrawOp::Image {
+                        x,
+                        y,
+                        w,
+                        h,
+                        width_px,
+                        height_px,
+                        rgba,
+                        ..
+                    } => {
+                        if *width_px > 0 && *height_px > 0 {
+                            let mut bgra = Vec::with_capacity(rgba.len());
+                            for px in rgba.chunks_exact(4) {
+                                let a = px[3] as u16;
+                                let inv = 255 - a;
+                                let r = ((px[0] as u16 * a + 255 * inv) / 255) as u8;
+                                let g = ((px[1] as u16 * a + 255 * inv) / 255) as u8;
+                                let b = ((px[2] as u16 * a + 255 * inv) / 255) as u8;
+                                bgra.push(b);
+                                bgra.push(g);
+                                bgra.push(r);
+                                bgra.push(255);
+                            }
+                            let bmi = BITMAPINFO {
+                                bmiHeader: BITMAPINFOHEADER {
+                                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                    biWidth: *width_px as i32,
+                                    biHeight: -(*height_px as i32),
+                                    biPlanes: 1,
+                                    biBitCount: 32,
+                                    biCompression: BI_RGB as u32,
+                                    biSizeImage: 0,
+                                    biXPelsPerMeter: 0,
+                                    biYPelsPerMeter: 0,
+                                    biClrUsed: 0,
+                                    biClrImportant: 0,
+                                },
+                                bmiColors: [RGBQUAD {
+                                    rgbBlue: 0,
+                                    rgbGreen: 0,
+                                    rgbRed: 0,
+                                    rgbReserved: 0,
+                                }],
+                            };
+                            unsafe {
+                                SetStretchBltMode(hdc, HALFTONE as i32);
+                                StretchDIBits(
+                                    hdc,
+                                    (*x * sx).round() as i32,
+                                    (*y * sy).round() as i32,
+                                    (*w * sx).round() as i32,
+                                    (*h * sy).round() as i32,
+                                    0,
+                                    0,
+                                    *width_px as i32,
+                                    *height_px as i32,
+                                    bgra.as_ptr().cast(),
+                                    &bmi,
+                                    DIB_RGB_COLORS,
+                                    SRCCOPY,
+                                );
+                            }
+                        }
+                    }
                 }
             }
 

@@ -68,8 +68,9 @@ flowchart TD
 ![FOSSBooks Home Dark](docs/screenshots/home-dark.png)
 ![FOSSBooks Home Light](docs/screenshots/home-light.png)
 
-### Invoices, Page-Fit Print Preview & Reports
+### Invoices, Forms & Letterhead Designer, Print Preview & Reports
 ![FOSSBooks Create Invoice](docs/screenshots/invoice-dark.png)
+![FOSSBooks Forms & Letterhead Designer](docs/screenshots/form-designer-dark.png)
 ![FOSSBooks Print Preview](docs/screenshots/print-preview-dark.png)
 ![FOSSBooks Report Center](docs/screenshots/reports-dark.png)
 

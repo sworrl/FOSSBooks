@@ -16,6 +16,9 @@ use crate::views::customer_center::{
 use crate::views::employee_center::{
     render_employee_center, EmployeeAction, EmployeeCenterState,
 };
+use crate::views::form_designer::{
+    render_form_designer, FormDesignerAction, FormDesignerState,
+};
 use crate::views::home::{render_home, HomeState};
 use crate::views::invoice_form::{render_invoice_form, InvoiceAction, InvoiceFormState};
 use crate::views::item_list::{render_item_list, ItemListAction, ItemListState};
@@ -40,8 +43,9 @@ use egui::{
 use fossbooks_core::reports::ReportKind;
 use fossbooks_core::{AccountType, WriteMode, FOSSBOOKS_BRAND, FOSSBOOKS_VERSION};
 use fossbooks_print::{
-    build_check_doc, build_customer_statement_doc, build_invoice_doc, build_pick_list_doc,
-    build_purchase_order_doc, build_sales_order_doc, PrintDoc,
+    build_check_doc_branded, build_customer_statement_doc_branded, build_invoice_doc_branded,
+    build_pick_list_doc_branded, build_purchase_order_doc_branded, build_sales_order_doc_branded,
+    FormBranding, PrintDoc,
 };
 use fossbooks_proto::{ClientTransportKind, RpcRequest};
 
@@ -100,7 +104,10 @@ pub struct FossBooksApp {
     journal_entry: JournalEntryState,
     report_center: ReportCenterState,
     team_chat: TeamChatState,
+    form_designer: FormDesignerState,
     onboarding: OnboardingState,
+    branding: FormBranding,
+    branding_from_disk: bool,
 }
 
 impl FossBooksApp {
@@ -122,10 +129,20 @@ impl FossBooksApp {
     }
 
     pub fn with_handles(
+        bridge: Box<dyn BackendBridge>,
+        initial_theme: Option<ThemeMode>,
+        updater: Box<dyn UpdaterHandle>,
+        printer: Box<dyn PrintHandle>,
+    ) -> Self {
+        Self::with_handles_and_branding(bridge, initial_theme, updater, printer, None)
+    }
+
+    pub fn with_handles_and_branding(
         mut bridge: Box<dyn BackendBridge>,
         initial_theme: Option<ThemeMode>,
         updater: Box<dyn UpdaterHandle>,
         printer: Box<dyn PrintHandle>,
+        initial_branding: Option<FormBranding>,
     ) -> Self {
         let mut snap = AppSnapshot::default();
         snap.transport = bridge.transport_kind();
@@ -134,6 +151,10 @@ impl FossBooksApp {
 
         let theme_mode = initial_theme.unwrap_or_else(load_theme_mode);
         let updater_settings = updater.current_settings();
+        let branding_from_disk = initial_branding.is_some();
+        let branding = initial_branding.unwrap_or_else(|| {
+            FormBranding::default_for_company(&snap.metrics.company_name)
+        });
 
         Self {
             bridge,
@@ -181,8 +202,15 @@ impl FossBooksApp {
             journal_entry: JournalEntryState::default(),
             report_center: ReportCenterState::default(),
             team_chat: TeamChatState::default(),
+            form_designer: FormDesignerState::default(),
             onboarding: OnboardingState::default(),
+            branding,
+            branding_from_disk,
         }
+    }
+
+    pub fn branding(&self) -> &FormBranding {
+        &self.branding
     }
 
     pub fn open_tab(&mut self, tab: OpenTab) {
@@ -338,6 +366,7 @@ fn tab_icon(tab: &OpenTab) -> QbIcon {
         OpenTab::JournalEntry => QbIcon::ChartOfAccounts,
         OpenTab::ReportCenter => QbIcon::Reports,
         OpenTab::TeamChat => QbIcon::TeamChat,
+        OpenTab::FormDesigner => QbIcon::Print,
         OpenTab::Onboarding => QbIcon::NewDoc,
         OpenTab::ServerAudit => QbIcon::ServerAudit,
     }
@@ -473,6 +502,12 @@ impl eframe::App for FossBooksApp {
         }
 
         self.bridge.snapshot(&mut self.snap);
+        if !self.branding_from_disk
+            && !self.snap.metrics.company_name.trim().is_empty()
+            && self.branding.company_name != self.snap.metrics.company_name
+        {
+            self.branding.company_name = self.snap.metrics.company_name.clone();
+        }
         if let Some(full_inv) = self.snap.pending_invoice_detail.take() {
             let cur = self.invoice_form.invoice_no.trim().to_string();
             let target = full_inv.header.ref_number.trim();
@@ -638,6 +673,10 @@ impl eframe::App for FossBooksApp {
                             self.open_tab(OpenTab::Onboarding);
                             ui.close_menu();
                         }
+                        if ui.button("Form Templates & Letterhead...").clicked() {
+                            self.open_tab(OpenTab::FormDesigner);
+                            ui.close_menu();
+                        }
                         if ui.button("Refresh Company Data").clicked() {
                             refresh_all(self.bridge.as_mut());
                             ui.close_menu();
@@ -702,6 +741,10 @@ impl eframe::App for FossBooksApp {
                         }
                         if ui.button("Item List").clicked() {
                             self.open_tab(OpenTab::ItemList);
+                            ui.close_menu();
+                        }
+                        if ui.button("Form Templates & Letterhead...").clicked() {
+                            self.open_tab(OpenTab::FormDesigner);
                             ui.close_menu();
                         }
                         ui.separator();
@@ -1172,6 +1215,7 @@ impl eframe::App for FossBooksApp {
                                 (QbIcon::Bank, "Banking & Register", OpenTab::Banking),
                                 (QbIcon::ChartOfAccounts, "Chart of Accounts", OpenTab::ChartOfAccounts),
                                 (QbIcon::Reports, "Report Center", OpenTab::ReportCenter),
+                                (QbIcon::Print, "Forms & Letterhead", OpenTab::FormDesigner),
                                 (QbIcon::TeamChat, "Team Chat & Handoff", OpenTab::TeamChat),
                                 (QbIcon::NewDoc, "Onboarding & URD", OpenTab::Onboarding),
                                 (QbIcon::ServerAudit, "DB Server & Audit", OpenTab::ServerAudit),
@@ -1429,8 +1473,8 @@ impl eframe::App for FossBooksApp {
                                         self.open_invoice_ref(ref_num, None);
                                     }
                                     CustomerAction::PrintStatement(c) => {
-                                        let doc = build_customer_statement_doc(
-                                            &self.snap.metrics.company_name,
+                                        let doc = build_customer_statement_doc_branded(
+                                            &self.branding,
                                             &c,
                                             &self.snap.selected_customer_txns,
                                         );
@@ -1538,7 +1582,7 @@ impl eframe::App for FossBooksApp {
                                             .find(|c| c.name.eq_ignore_ascii_case(&self.invoice_form.customer_name))
                                             .map(|c| c.email.clone())
                                             .unwrap_or_default();
-                                        let doc = build_invoice_doc(&self.snap.metrics.company_name, &inv);
+                                        let doc = build_invoice_doc_branded(&self.branding, &inv);
                                         self.open_print_preview(doc, cust_email);
                                     }
                                     InvoiceAction::HandOff(att) => {
@@ -1579,12 +1623,12 @@ impl eframe::App for FossBooksApp {
                                         self.open_tab(OpenTab::CreateInvoice);
                                     }
                                     SalesOrderAction::PrintPreview(so) => {
-                                        let doc = build_sales_order_doc(&self.snap.metrics.company_name, &so);
+                                        let doc = build_sales_order_doc_branded(&self.branding, &so);
                                         self.open_print_preview(doc, String::new());
                                     }
                                     SalesOrderAction::PrintPickList { so, hide_prices } => {
-                                        let doc = build_pick_list_doc(
-                                            &self.snap.metrics.company_name,
+                                        let doc = build_pick_list_doc_branded(
+                                            &self.branding,
                                             &so,
                                             hide_prices,
                                         );
@@ -1606,7 +1650,7 @@ impl eframe::App for FossBooksApp {
                                     &pal,
                                 ) {
                                     PurchaseOrderAction::PrintPreview(po) => {
-                                        let doc = build_purchase_order_doc(&self.snap.metrics.company_name, &po);
+                                        let doc = build_purchase_order_doc_branded(&self.branding, &po);
                                         self.open_print_preview(doc, String::new());
                                     }
                                     PurchaseOrderAction::ReceiveToBill(po) => {
@@ -1664,7 +1708,7 @@ impl eframe::App for FossBooksApp {
                                     self.bridge.as_mut(),
                                     &pal,
                                 ) {
-                                    let doc = build_check_doc(&self.snap.metrics.company_name, &chk);
+                                    let doc = build_check_doc_branded(&self.branding, &chk);
                                     self.open_print_preview(doc, String::new());
                                 }
                             }
@@ -1681,6 +1725,7 @@ impl eframe::App for FossBooksApp {
                                 match render_report_center(
                                     ui,
                                     &mut self.report_center,
+                                    &self.branding,
                                     &self.snap,
                                     self.bridge.as_mut(),
                                     &pal,
@@ -1720,6 +1765,20 @@ impl eframe::App for FossBooksApp {
                                     TeamChatAction::None => {}
                                 }
                             }
+                            OpenTab::FormDesigner => {
+                                if let FormDesignerAction::OpenPrintPreview(doc) =
+                                    render_form_designer(
+                                        ui,
+                                        &mut self.form_designer,
+                                        &mut self.branding,
+                                        &self.snap,
+                                        self.printer.as_ref(),
+                                        &pal,
+                                    )
+                                {
+                                    self.open_print_preview(doc, String::new());
+                                }
+                            }
                             OpenTab::Onboarding => {
                                 render_onboarding(
                                     ui,
@@ -1741,6 +1800,10 @@ impl eframe::App for FossBooksApp {
             });
 
         render_print_preview_modal(ctx, &mut self.print_preview, self.printer.as_ref(), &pal);
+        if self.print_preview.open_designer_requested {
+            self.print_preview.open_designer_requested = false;
+            self.open_tab(OpenTab::FormDesigner);
+        }
 
         // Quick Find modal (Ctrl+F)
         if self.find_modal_open {

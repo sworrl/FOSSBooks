@@ -11,5 +11,7 @@
 *.exe
 *.dll
 _recon/
+/deploy/
+/local_branding/
 .env
 *.bak*

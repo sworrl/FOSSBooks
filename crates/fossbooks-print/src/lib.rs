@@ -1,11 +1,15 @@
+pub mod branding;
 pub mod ir;
 pub mod pdf;
 pub mod win_gdi;
 
+pub use branding::{load_logo_from_path, FormBranding, LetterheadLayout, LogoImage};
 pub use ir::{
-    build_check_doc, build_customer_statement_doc, build_invoice_doc, build_pick_list_doc,
-    build_purchase_order_doc, build_report_doc, build_sales_order_doc, DrawOp, PrintDoc, PrintPage,
-    TextAlign,
+    build_check_doc, build_check_doc_branded, build_customer_statement_doc,
+    build_customer_statement_doc_branded, build_invoice_doc, build_invoice_doc_branded,
+    build_pick_list_doc, build_pick_list_doc_branded, build_purchase_order_doc,
+    build_purchase_order_doc_branded, build_report_doc, build_report_doc_branded,
+    build_sales_order_doc, build_sales_order_doc_branded, DrawOp, PrintDoc, PrintPage, TextAlign,
 };
 pub use pdf::render_pdf;
 pub use win_gdi::{list_windows_printers, print_doc_win32, save_and_open_pdf, PrinterInfo};
@@ -152,5 +156,51 @@ mod tests {
         };
         let c_pdf = render_pdf(&build_check_doc(&ds.company_name, &chk));
         assert!(c_pdf.starts_with(b"%PDF-1.4"));
+    }
+
+    #[test]
+    fn branded_letterhead_layouts_and_logo_xobject_render_cleanly() {
+        use fossbooks_core::starter::demo_dataset;
+        let ds = demo_dataset();
+        let mut b = FormBranding::default_for_company("Acme Produce Wholesale");
+        b.tagline = "Cold Chain Wholesale Since 1995".into();
+        b.address_line1 = "100 Market Dock".into();
+        b.city_state_zip = "Pittsburgh, PA 15222".into();
+        b.phone = "(412) 555-0140".into();
+        b.website = "acme-produce.example".into();
+        b.show_lot_column = true;
+        b.show_remit_stub = true;
+        b.show_signature_line = true;
+        b.remit_to_lines = vec![
+            "Acme Produce Wholesale".into(),
+            "PO Box 9001, Pittsburgh, PA 15222".into(),
+        ];
+        b.payment_instructions = "ACH routing available upon request".into();
+        b.watermark_text = "SAMPLE".into();
+        // 4x4 RGBA test logo
+        let rgba = vec![20u8, 120u8, 60u8, 255u8].repeat(16);
+        b.logo_image = Some(LogoImage::from_rgba(4, 4, rgba).unwrap());
+
+        let json = serde_json::to_string(&b).unwrap();
+        let rt: FormBranding = serde_json::from_str(&json).unwrap();
+        assert_eq!(rt.company_name, "Acme Produce Wholesale");
+        assert!(rt.show_remit_stub);
+
+        for &layout in LetterheadLayout::all() {
+            b.layout = layout;
+            let inv_doc = build_invoice_doc_branded(&b, &ds.invoices[0]);
+            let pdf = render_pdf(&inv_doc);
+            let s = String::from_utf8_lossy(&pdf);
+            assert!(s.starts_with("%PDF-1.4"));
+            assert!(s.contains("/Subtype /Image"), "layout {:?} missing image XObject", layout);
+            assert!(s.contains("100 Market Dock"), "layout {:?} missing address", layout);
+            assert!(s.contains("555-0140"), "layout {:?} missing phone", layout);
+            assert!(s.contains("PO Box 9001"), "layout {:?} missing remit stub", layout);
+        }
+
+        let po_pdf = render_pdf(&build_purchase_order_doc_branded(&b, &ds.purchase_orders[0]));
+        assert!(String::from_utf8_lossy(&po_pdf).contains("Buyer Approval Signature"));
+        let st_pdf = render_pdf(&build_customer_statement_doc_branded(&b, &ds.customers[0], &[]));
+        assert!(String::from_utf8_lossy(&st_pdf).contains("/Subtype /Image"));
     }
 }

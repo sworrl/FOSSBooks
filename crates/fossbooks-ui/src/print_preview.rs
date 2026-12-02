@@ -1,6 +1,13 @@
 use crate::theme::QbPalette;
-use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
-use fossbooks_print::{render_pdf, DrawOp, PrintDoc, PrinterInfo, TextAlign};
+use egui::{
+    Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, RichText, Stroke,
+    TextureHandle, TextureOptions, Vec2,
+};
+use fossbooks_print::{
+    load_logo_from_path, render_pdf, DrawOp, FormBranding, LogoImage, PrintDoc, PrinterInfo,
+    TextAlign,
+};
+use std::collections::HashMap;
 
 pub trait PrintHandle {
     fn list_printers(&self) -> Vec<PrinterInfo>;
@@ -9,6 +16,12 @@ pub trait PrintHandle {
     fn open_pdf(&self, doc: &PrintDoc) -> Result<String, String>;
     fn email_pdf_draft(&self, doc: &PrintDoc, to_email: &str) -> Result<String, String>;
     fn save_csv_report(&self, filename: &str, csv: &str) -> Result<String, String>;
+    fn save_branding(&self, _branding: &FormBranding) -> Result<String, String> {
+        Ok("Letterhead branding active for current session".into())
+    }
+    fn load_logo(&self, path: &str) -> Result<LogoImage, String> {
+        load_logo_from_path(std::path::Path::new(path.trim()))
+    }
 }
 
 #[derive(Default)]
@@ -61,6 +74,8 @@ pub struct PrintPreviewState {
     pub fit_to_page: bool,
     pub status_msg: String,
     pub status_ok: bool,
+    pub open_designer_requested: bool,
+    pub logo_textures: HashMap<u64, TextureHandle>,
 }
 
 impl PrintPreviewState {
@@ -231,6 +246,9 @@ pub fn render_print_preview_modal(
                                 }
                             }
                         }
+                        if ui.button("Customize Letterhead...").clicked() {
+                            state.open_designer_requested = true;
+                        }
                     });
 
                     ui.add_space(4.0);
@@ -286,31 +304,46 @@ pub fn render_print_preview_modal(
                 .show(ui, |ui| {
                     if fits_without_scroll {
                         ui.vertical_centered(|ui| {
-                            paint_preview_page(ui, &doc, state.page_idx, scale, pal);
+                            paint_preview_page(
+                                ui,
+                                &doc,
+                                state.page_idx,
+                                scale,
+                                pal,
+                                &mut state.logo_textures,
+                            );
                         });
                     } else {
                         egui::ScrollArea::both()
                             .max_height((avail.y - 8.0).max(120.0))
                             .show(ui, |ui| {
                                 ui.vertical_centered(|ui| {
-                                    paint_preview_page(ui, &doc, state.page_idx, scale, pal);
+                                    paint_preview_page(
+                                        ui,
+                                        &doc,
+                                        state.page_idx,
+                                        scale,
+                                        pal,
+                                        &mut state.logo_textures,
+                                    );
                                 });
                             });
                     }
                 });
         });
 
-    if !is_open {
+    if !is_open || state.open_designer_requested {
         state.open = false;
     }
 }
 
-fn paint_preview_page(
+pub fn paint_preview_page(
     ui: &mut egui::Ui,
     doc: &PrintDoc,
     page_idx: usize,
     scale: f32,
     pal: &QbPalette,
+    logo_textures: &mut HashMap<u64, TextureHandle>,
 ) {
     let pw = doc.page_width_pt * scale;
     let ph = doc.page_height_pt * scale;
@@ -401,6 +434,40 @@ fn paint_preview_page(
                         FontId::proportional((*size_pt * scale).max(6.0)),
                         Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
                     );
+                }
+                DrawOp::Image {
+                    x,
+                    y,
+                    w,
+                    h,
+                    width_px,
+                    height_px,
+                    rgba,
+                    cache_key,
+                } => {
+                    if *width_px > 0 && *height_px > 0 {
+                        let tex = logo_textures.entry(*cache_key).or_insert_with(|| {
+                            let img = ColorImage::from_rgba_unmultiplied(
+                                [*width_px as usize, *height_px as usize],
+                                rgba,
+                            );
+                            ui.ctx().load_texture(
+                                format!("fb-logo-{cache_key}"),
+                                img,
+                                TextureOptions::LINEAR,
+                            )
+                        });
+                        let rect = Rect::from_min_size(
+                            Pos2::new(origin.x + *x * scale, origin.y + *y * scale),
+                            Vec2::new(*w * scale, *h * scale),
+                        );
+                        painter.image(
+                            tex.id(),
+                            rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
                 }
             }
         }

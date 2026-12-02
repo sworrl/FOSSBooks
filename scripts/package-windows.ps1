@@ -1,7 +1,9 @@
 ﻿param(
     [string]$Thumbprint = "1DD591FE302792619448B852E6D30BB4CAB30833",
     [string]$Version = "27.001.004",
-    [string]$Channel = "stable"
+    [string]$Channel = "stable",
+    [string]$BrandingDir = "",
+    [string]$ClientTag = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -55,13 +57,34 @@ Sign-Binary $launcherExe $cert
 
 Write-Host "=== 5. Pack signed payload.fbpkg ==="
 $payloadPath = "$Root\target\release\payload.fbpkg"
-python "$Root\scripts\pack_payload.py" $payloadPath `
-    "fossbooks.exe=$appExe" `
-    "fossbooks-db.exe=$dbExe" `
-    "fossbooks-launcher.exe=$launcherExe" `
-    "icons/fossbooks.ico=$Root\assets\branding\fossbooks.ico" `
-    "icons/fossbooks-db.ico=$Root\assets\branding\fossbooks-db.ico" `
+$packArgs = @(
+    "$Root\scripts\pack_payload.py",
+    $payloadPath,
+    "fossbooks.exe=$appExe",
+    "fossbooks-db.exe=$dbExe",
+    "fossbooks-launcher.exe=$launcherExe",
+    "icons/fossbooks.ico=$Root\assets\branding\fossbooks.ico",
+    "icons/fossbooks-db.ico=$Root\assets\branding\fossbooks-db.ico",
     "icons/fossbooks-file.ico=$Root\assets\branding\fossbooks-file.ico"
+)
+
+$hasClientBranding = -not [string]::IsNullOrWhiteSpace($BrandingDir)
+$resolvedBranding = $null
+if ($hasClientBranding) {
+    $resolvedBranding = (Resolve-Path $BrandingDir).Path
+    $bJson = Join-Path $resolvedBranding "branding.json"
+    if (-not (Test-Path $bJson)) { throw "Missing branding.json in $resolvedBranding" }
+    Write-Host "  Bundling client branding overlay from: $resolvedBranding"
+    $packArgs += "branding/branding.json=$bJson"
+    foreach ($logoExt in @("png", "jpg", "jpeg")) {
+        $logoFile = Join-Path $resolvedBranding "logo.$logoExt"
+        if (Test-Path $logoFile) {
+            $packArgs += "branding/logo.$logoExt=$logoFile"
+        }
+    }
+}
+
+python @packArgs
 if ($LASTEXITCODE -ne 0) { throw "pack_payload.py failed" }
 
 Write-Host "=== 6. Build self-contained 64-bit setup installer ==="
@@ -69,6 +92,30 @@ $env:FOSSBOOKS_PAYLOAD_PATH = $payloadPath
 cargo build --release -p fossbooks-setup
 if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p fossbooks-setup failed" }
 Remove-Item Env:\FOSSBOOKS_PAYLOAD_PATH -ErrorAction SilentlyContinue
+
+if ($hasClientBranding) {
+    $tag = if ([string]::IsNullOrWhiteSpace($ClientTag)) { "custom" } else { $ClientTag.Trim() }
+    $clientRoot = "$Root\dist\client-builds"
+    $clientAppDir = "$clientRoot\$tag"
+    $clientBrandDest = "$clientAppDir\branding"
+    New-Item -ItemType Directory -Force -Path $clientRoot,$clientAppDir,$clientBrandDest | Out-Null
+
+    $cSetup = "$clientRoot\FOSSBooks-Setup-$tag-$Version-x64.exe"
+    Copy-Item "$Root\target\release\fossbooks-setup.exe" $cSetup -Force
+    Copy-Item $appExe "$clientAppDir\fossbooks.exe" -Force
+    Copy-Item $dbExe "$clientAppDir\fossbooks-db.exe" -Force
+    Copy-Item $launcherExe "$clientAppDir\fossbooks-launcher.exe" -Force
+    Copy-Item (Join-Path $resolvedBranding "*") $clientBrandDest -Force
+
+    Write-Host "=== 7. Sign client-branded installer & verify ==="
+    Sign-Binary $cSetup $cert
+    $v = Get-AuthenticodeSignature $cSetup
+    if ($v.Status -ne "Valid") { throw "Verification failed for $cSetup : $($v.Status)" }
+    $sz = (Get-Item $cSetup).Length
+    Write-Host ("VERIFIED CLIENT BUILD | {0} | {1} bytes | Status={2} | Thumbprint={3}" -f (Split-Path -Leaf $cSetup), $sz, $v.Status, $v.SignerCertificate.Thumbprint)
+    Write-Host "Client portable folder ready: $clientAppDir"
+    return
+}
 
 $distDir = "$Root\dist"
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null

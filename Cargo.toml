@@ -51,7 +51,7 @@ tower-http = { version = "0.6", features = ["cors", "fs"] }
 egui = "0.31"
 egui_extras = "0.31"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = "0.3"

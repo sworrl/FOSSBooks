@@ -889,6 +889,9 @@ version = "27.1.4"
 dependencies = [
  "chrono",
  "fossbooks-core",
+ "image",
+ "serde",
+ "serde_json",
  "windows-sys 0.59.0",
 ]
 
@@ -1409,6 +1412,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

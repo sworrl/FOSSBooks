@@ -204,6 +204,7 @@ impl ScreenshotHarness {
         ("banking.png", OpenTab::Banking),
         ("journal_entry.png", OpenTab::JournalEntry),
         ("report_center.png", OpenTab::ReportCenter),
+        ("form_designer.png", OpenTab::FormDesigner),
         ("onboarding.png", OpenTab::Onboarding),
         ("item_list.png", OpenTab::ItemList),
         ("team_chat.png", OpenTab::TeamChat),
@@ -386,8 +387,8 @@ impl ScreenshotHarness {
             self.smoke_report_printed = true;
             // Verify vector print PDF generation for hydrated live invoice
             let inv_built = self.inner.invoice_form().build_invoice();
-            let print_doc = fossbooks_print::build_invoice_doc(
-                &self.inner.snapshot().metrics.company_name,
+            let print_doc = fossbooks_print::build_invoice_doc_branded(
+                self.inner.branding(),
                 &inv_built,
             );
             let pdf_bytes = fossbooks_print::render_pdf(&print_doc);
@@ -436,7 +437,7 @@ impl ScreenshotHarness {
                 fossbooks_core::reports::ReportKind::InventoryValuationSummary,
                 &r_inp,
             );
-            let rep_doc = fossbooks_print::build_report_doc(&snap.metrics.company_name, &bs);
+            let rep_doc = fossbooks_print::build_report_doc_branded(self.inner.branding(), &bs);
             let rep_pdf = fossbooks_print::render_pdf(&rep_doc);
             let reports_ok = !pnl.rows.is_empty()
                 && !bs.rows.is_empty()
@@ -642,8 +643,8 @@ impl eframe::App for ScreenshotHarness {
                 let next_tab = &Self::TARGETS[self.step_idx].1;
                 self.inner.open_tab(next_tab.clone());
                 if next_name == "print_preview.png" {
-                    let doc = fossbooks_print::build_invoice_doc(
-                        &self.inner.snapshot().metrics.company_name,
+                    let doc = fossbooks_print::build_invoice_doc_branded(
+                        self.inner.branding(),
                         &self.inner.invoice_form().build_invoice(),
                     );
                     self.inner.open_print_preview(doc, String::new());
@@ -717,6 +718,7 @@ fn main() -> eframe::Result<()> {
     let mut smoke_test = false;
     let mut theme_override: Option<ThemeMode> = None;
     let mut screenshot_dir: Option<PathBuf> = None;
+    let mut branding_dir: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -730,6 +732,10 @@ fn main() -> eframe::Result<()> {
             }
             "--piparr-url" if i + 1 < args.len() => {
                 piparr_url = args[i + 1].clone();
+                i += 2;
+            }
+            "--branding-dir" if i + 1 < args.len() => {
+                branding_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--theme" if i + 1 < args.len() => {
@@ -780,6 +786,17 @@ fn main() -> eframe::Result<()> {
     }
 
     let native_updater = updater::NativeUpdater::start(None);
+    let (discovered_branding, discovered_dir) = fossbooks_print::FormBranding::discover_active(
+        branding_dir.as_deref(),
+        "FOSSBooks 27",
+    );
+    let save_dir = branding_dir
+        .clone()
+        .or(discovered_dir.clone())
+        .unwrap_or_else(fossbooks_print::FormBranding::default_user_branding_dir);
+    let email_company = discovered_branding.company_name.clone();
+    let initial_branding = discovered_dir.map(|_| discovered_branding);
+
     let initial_theme = theme_override.unwrap_or(ThemeMode::Light);
     let title = format!("FOSSBooks {} - Manufacturing & Wholesale", FOSSBOOKS_VERSION);
     let mut viewport = egui::ViewportBuilder::default()
@@ -800,11 +817,15 @@ fn main() -> eframe::Result<()> {
         "FOSSBooks 27",
         options,
         Box::new(move |_cc| {
-            let app = FossBooksApp::with_handles(
+            let app = FossBooksApp::with_handles_and_branding(
                 bridge,
                 theme_override,
                 Box::new(native_updater),
-                Box::new(printer::NativePrintHandle::default()),
+                Box::new(printer::NativePrintHandle::with_branding(
+                    save_dir,
+                    email_company,
+                )),
+                initial_branding,
             );
             Ok(Box::new(ScreenshotHarness::new(
                 app,

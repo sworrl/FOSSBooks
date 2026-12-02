@@ -1,10 +1,37 @@
 use crate::directory_sync;
-use fossbooks_print::{list_windows_printers, print_doc_win32, save_and_open_pdf, PrintDoc, PrinterInfo};
+use fossbooks_print::{
+    list_windows_printers, load_logo_from_path, print_doc_win32, save_and_open_pdf, FormBranding,
+    LogoImage, PrintDoc, PrinterInfo,
+};
 use fossbooks_ui::PrintHandle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-#[derive(Default)]
-pub struct NativePrintHandle;
+pub struct NativePrintHandle {
+    pub branding_save_dir: PathBuf,
+    pub email_company_name: String,
+}
+
+impl Default for NativePrintHandle {
+    fn default() -> Self {
+        Self {
+            branding_save_dir: FormBranding::default_user_branding_dir(),
+            email_company_name: "FOSSBooks 27".into(),
+        }
+    }
+}
+
+impl NativePrintHandle {
+    pub fn with_branding(save_dir: PathBuf, company_name: String) -> Self {
+        Self {
+            branding_save_dir: save_dir,
+            email_company_name: if company_name.trim().is_empty() {
+                "FOSSBooks 27".into()
+            } else {
+                company_name
+            },
+        }
+    }
+}
 
 fn pdf_export_dir() -> PathBuf {
     std::env::var("USERPROFILE")
@@ -46,8 +73,8 @@ impl PrintHandle for NativePrintHandle {
         let target = std::env::temp_dir().join("fossbooks_print").join(format!("{safe}.pdf"));
         let p = save_and_open_pdf(doc, Some(&target))?;
         let body = format!(
-            "Hello,\n\nPlease find the attached PDF for {}.\n\nThank you,\nNorthwind Wholesale Supply",
-            doc.title
+            "Hello,\n\nPlease find the attached PDF for {}.\n\nThank you,\n{}",
+            doc.title, self.email_company_name
         );
         directory_sync::open_outlook_draft(to_email, &doc.title, &body, Some(&p))
     }
@@ -64,5 +91,39 @@ impl PrintHandle for NativePrintHandle {
         let target = dir.join(safe);
         std::fs::write(&target, csv.as_bytes()).map_err(|e| e.to_string())?;
         Ok(format!("Exported CSV to {}", target.display()))
+    }
+
+    fn save_branding(&self, branding: &FormBranding) -> Result<String, String> {
+        let mut to_save = branding.clone();
+        // Copy external logo beside branding.json so deployments and portable copies stay intact.
+        let logo_raw = to_save.logo_path.trim().to_string();
+        if !logo_raw.is_empty() {
+            let src = Path::new(&logo_raw);
+            if src.exists() && src.parent() != Some(self.branding_save_dir.as_path()) {
+                let _ = std::fs::create_dir_all(&self.branding_save_dir);
+                let ext = src
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or("png");
+                let dst_name = format!("logo.{ext}");
+                let dst = self.branding_save_dir.join(&dst_name);
+                if std::fs::copy(src, &dst).is_ok() {
+                    to_save.logo_path = dst_name;
+                }
+            }
+        }
+        let saved = to_save.save_to_dir(&self.branding_save_dir)?;
+        Ok(format!("Saved letterhead & form branding to {}", saved.display()))
+    }
+
+    fn load_logo(&self, path: &str) -> Result<LogoImage, String> {
+        let trimmed = path.trim();
+        let p = Path::new(trimmed);
+        if p.is_absolute() || p.exists() {
+            load_logo_from_path(p)
+        } else {
+            load_logo_from_path(&self.branding_save_dir.join(p))
+        }
     }
 }

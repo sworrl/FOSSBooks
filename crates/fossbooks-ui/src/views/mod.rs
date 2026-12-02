@@ -3,6 +3,7 @@ pub mod bills;
 pub mod chart_of_accounts;
 pub mod customer_center;
 pub mod employee_center;
+pub mod form_designer;
 pub mod home;
 pub mod invoice_form;
 pub mod item_list;
@@ -33,6 +34,7 @@ pub enum OpenTab {
     JournalEntry,
     ReportCenter,
     TeamChat,
+    FormDesigner,
     Onboarding,
     ServerAudit,
 }
@@ -55,6 +57,7 @@ impl OpenTab {
             Self::JournalEntry => "Make General Journal Entries",
             Self::ReportCenter => "Report Center",
             Self::TeamChat => "Team Chat & Handoffs",
+            Self::FormDesigner => "Forms & Letterhead",
             Self::Onboarding => "Onboarding & URD",
             Self::ServerAudit => "DB Server & Audit",
         }
