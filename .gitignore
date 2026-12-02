@@ -1,0 +1,15 @@
+/target
+/dist
+*.qbw
+*.qbb
+*.qbm
+*.qba
+*.tlg
+*.nd
+*.cab
+*.msi
+*.exe
+*.dll
+_recon/
+.env
+*.bak*

@@ -1,0 +1,831 @@
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse, Json};
+use axum::routing::{get, post};
+use axum::Router;
+use chrono::{Duration, Utc};
+use fossbooks_core::{
+    ChatMessage, DirectoryConfig, DirectorySyncStatus, DirectoryUser, HandoffStatus,
+    IdentitySource, OnboardingRequest,
+};
+use fossbooks_urd::import_qb::{
+    create_fresh_urd_company, import_auto_file, scan_quickbooks_environment,
+};
+use fossbooks_proto::rpc::LookupsBundle;
+use fossbooks_proto::{
+    encode_frame, AuditEntryDto, BackupReportDto, ChainReportDto, ClientTransportKind,
+    RecordLockInfo, RpcEnvelope, RpcRequest, RpcResponse, SessionInfo, SessionRole,
+    StoreMetricsDto,
+};
+use fossbooks_urd::UrdStore;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::services::ServeDir;
+
+pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\fossbooks-db";
+pub const DEFAULT_TCP_ADDR: &str = "127.0.0.1:24840";
+pub const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:24841";
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct SessionRegistry {
+    sessions: HashMap<String, SessionInfo>,
+    locks: HashMap<String, RecordLockInfo>,
+}
+
+impl SessionRegistry {
+    pub fn heartbeat(
+        &mut self,
+        session_id: String,
+        username: String,
+        workstation: String,
+        transport: ClientTransportKind,
+        active_view: String,
+    ) {
+        let now = Utc::now();
+        self.sessions.insert(
+            session_id.clone(),
+            SessionInfo {
+                session_id,
+                username,
+                workstation,
+                transport,
+                active_view,
+                last_seen: now,
+                role: SessionRole::FossBooksUser,
+                source_detail: "Direct FOSSBooks DB client".into(),
+            },
+        );
+        self.prune(now);
+    }
+
+    pub fn list_active(&mut self) -> Vec<SessionInfo> {
+        let now = Utc::now();
+        self.prune(now);
+        let mut out: Vec<_> = self.sessions.values().cloned().collect();
+        out.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+        out
+    }
+
+    pub fn acquire_lock(
+        &mut self,
+        record_key: String,
+        session_id: String,
+        user: String,
+    ) -> Result<RecordLockInfo, String> {
+        let now = Utc::now();
+        self.prune(now);
+        if let Some(existing) = self.locks.get(&record_key) {
+            if existing.holder_session_id != session_id {
+                return Err(format!(
+                    "record {} is locked by {} ({})",
+                    record_key, existing.holder_user, existing.holder_session_id
+                ));
+            }
+        }
+        let info = RecordLockInfo {
+            record_key: record_key.clone(),
+            holder_session_id: session_id,
+            holder_user: user,
+            acquired_at: now,
+        };
+        self.locks.insert(record_key, info.clone());
+        Ok(info)
+    }
+
+    pub fn release_lock(&mut self, record_key: &str, session_id: &str) {
+        if let Some(existing) = self.locks.get(record_key) {
+            if existing.holder_session_id == session_id {
+                self.locks.remove(record_key);
+            }
+        }
+    }
+
+    fn prune(&mut self, now: chrono::DateTime<Utc>) {
+        let cutoff = now - Duration::minutes(5);
+        self.sessions.retain(|_, s| s.last_seen >= cutoff);
+        self.locks
+            .retain(|_, l| self.sessions.contains_key(&l.holder_session_id) && l.acquired_at >= now - Duration::minutes(30));
+    }
+}
+
+pub struct ServerState {
+    pub store: Arc<UrdStore>,
+    pub registry: RwLock<SessionRegistry>,
+    pub chat_messages: RwLock<Vec<ChatMessage>>,
+    pub directory_config: RwLock<DirectoryConfig>,
+    pub backup_dir: PathBuf,
+    pub web_dist_dir: Option<PathBuf>,
+}
+
+impl ServerState {
+    pub fn new(store: Arc<UrdStore>, backup_dir: PathBuf, web_dist_dir: Option<PathBuf>) -> Self {
+        Self {
+            store,
+            registry: RwLock::new(SessionRegistry::default()),
+            chat_messages: RwLock::new(Vec::new()),
+            directory_config: RwLock::new(DirectoryConfig::default()),
+            backup_dir,
+            web_dist_dir,
+        }
+    }
+}
+
+pub async fn dispatch_rpc(state: Arc<ServerState>, env: RpcEnvelope) -> RpcResponse {
+    let actor = if env.actor.trim().is_empty() {
+        "system".to_string()
+    } else {
+        env.actor.clone()
+    };
+    let session_id = env.session_id.clone();
+
+    match env.payload {
+        RpcRequest::Ping => RpcResponse::Pong {
+            server_version: format!("fossbooks-db/{}", env!("CARGO_PKG_VERSION")),
+        },
+        RpcRequest::Heartbeat {
+            username,
+            workstation,
+            transport,
+            active_view,
+        } => {
+            state
+                .registry
+                .write()
+                .unwrap()
+                .heartbeat(session_id, username, workstation, transport, active_view);
+            RpcResponse::Ack
+        }
+        RpcRequest::ListSessions => {
+            let list = state.registry.write().unwrap().list_active();
+            RpcResponse::Sessions(list)
+        }
+        RpcRequest::AcquireLock { record_key } => {
+            match state
+                .registry
+                .write()
+                .unwrap()
+                .acquire_lock(record_key, session_id, actor)
+            {
+                Ok(info) => RpcResponse::LockAcquired(info),
+                Err(msg) => RpcResponse::Error {
+                    code: 409,
+                    message: msg,
+                },
+            }
+        }
+        RpcRequest::ReleaseLock { record_key } => {
+            state
+                .registry
+                .write()
+                .unwrap()
+                .release_lock(&record_key, &session_id);
+            RpcResponse::Ack
+        }
+        req => {
+            let st = state.clone();
+            tokio::task::spawn_blocking(move || dispatch_blocking(&st, &actor, req))
+                .await
+                .unwrap_or_else(|e| RpcResponse::Error {
+                    code: 500,
+                    message: format!("worker panic: {e}"),
+                })
+        }
+    }
+}
+
+fn dispatch_blocking(state: &ServerState, actor: &str, req: RpcRequest) -> RpcResponse {
+    let res: Result<RpcResponse, fossbooks_urd::UrdError> = (|| match req {
+        RpcRequest::GetMetrics => {
+            let m = state.store.metrics()?;
+            Ok(RpcResponse::Metrics(StoreMetricsDto {
+                company_name: m.company_name,
+                edition: m.edition,
+                account_count: m.account_count,
+                customer_count: m.customer_count,
+                vendor_count: m.vendor_count,
+                item_count: m.item_count,
+                invoice_count: m.invoice_count,
+                sales_order_count: m.sales_order_count,
+                purchase_order_count: m.purchase_order_count,
+                journal_seq: m.journal_seq,
+                audit_seq: m.audit_seq,
+                file_bytes: m.file_bytes,
+            }))
+        }
+        RpcRequest::ListAccounts => Ok(RpcResponse::Accounts(state.store.list_accounts()?)),
+        RpcRequest::ListCustomers(p) => Ok(RpcResponse::Customers(state.store.list_customers(p)?)),
+        RpcRequest::ListVendors(p) => Ok(RpcResponse::Vendors(state.store.list_vendors(p)?)),
+        RpcRequest::ListItems(p) => Ok(RpcResponse::Items(state.store.list_items(p)?)),
+        RpcRequest::ListInvoices(p) => Ok(RpcResponse::Invoices(state.store.list_invoices(p)?)),
+        RpcRequest::ListSalesOrders(p) => {
+            Ok(RpcResponse::SalesOrders(state.store.list_sales_orders(p)?))
+        }
+        RpcRequest::ListPurchaseOrders(p) => Ok(RpcResponse::PurchaseOrders(
+            state.store.list_purchase_orders(p)?,
+        )),
+        RpcRequest::ListBills(p) => Ok(RpcResponse::Bills(state.store.list_bills(p)?)),
+        RpcRequest::ListLookups => Ok(RpcResponse::Lookups(LookupsBundle {
+            terms: state.store.list_terms()?,
+            price_levels: state.store.list_price_levels()?,
+            tax_codes: state.store.list_tax_codes()?,
+            classes: state.store.list_classes()?,
+            sites: state.store.list_sites()?,
+            employees: state.store.list_employees()?,
+        })),
+        RpcRequest::GetCustomerTxns { customer_id } => {
+            Ok(RpcResponse::CustomerTxns(state.store.get_customer_txns(&customer_id)?))
+        }
+        RpcRequest::GetAccountRegister { account_id } => {
+            let entries = state.store.get_account_register(&account_id)?;
+            Ok(RpcResponse::AccountRegister { account_id, entries })
+        }
+        RpcRequest::SaveCustomer(c) => {
+            Ok(RpcResponse::CustomerSaved(state.store.save_customer(c, actor)?))
+        }
+        RpcRequest::SaveVendor(v) => {
+            Ok(RpcResponse::VendorSaved(state.store.save_vendor(v, actor)?))
+        }
+        RpcRequest::SaveAccount(a) => {
+            Ok(RpcResponse::AccountSaved(state.store.save_account(a, actor)?))
+        }
+        RpcRequest::SaveItem(it) => Ok(RpcResponse::ItemSaved(state.store.save_item(it, actor)?)),
+        RpcRequest::PostInvoice(inv) => {
+            Ok(RpcResponse::InvoicePosted(state.store.post_invoice(inv, actor)?))
+        }
+        RpcRequest::PostReceivePayment(pmt) => Ok(RpcResponse::PaymentPosted(
+            state.store.post_receive_payment(pmt, actor)?,
+        )),
+        RpcRequest::SaveSalesOrder(so) => Ok(RpcResponse::SalesOrderSaved(
+            state.store.save_sales_order(so, actor)?,
+        )),
+        RpcRequest::SavePurchaseOrder(po) => Ok(RpcResponse::PurchaseOrderSaved(
+            state.store.save_purchase_order(po, actor)?,
+        )),
+        RpcRequest::PostBill(b) => Ok(RpcResponse::BillPosted(state.store.post_bill(b, actor)?)),
+        RpcRequest::PayBills(bp) => Ok(RpcResponse::BillPaymentPosted(state.store.pay_bills(bp, actor)?)),
+        RpcRequest::PostCheck(chk) => Ok(RpcResponse::CheckPosted(state.store.post_check(chk, actor)?)),
+        RpcRequest::PostDeposit(dep) => Ok(RpcResponse::DepositPosted(state.store.post_deposit(dep, actor)?)),
+        RpcRequest::AdjustInventory(adj) => {
+            let (item, adj) = state.store.adjust_inventory(adj, actor)?;
+            Ok(RpcResponse::InventoryAdjusted { item, adj })
+        }
+        RpcRequest::BuildAssembly(b) => {
+            let (assembly, build) = state.store.build_assembly(b, actor)?;
+            Ok(RpcResponse::AssemblyBuilt { assembly, build })
+        }
+        RpcRequest::PostJournalEntry(je) => Ok(RpcResponse::JournalPosted(
+            state.store.post_journal_entry(je, actor)?,
+        )),
+        RpcRequest::ListAuditEntries(p) => {
+            let page = state.store.list_audit_entries(p)?;
+            let items = page
+                .items
+                .into_iter()
+                .map(|a| AuditEntryDto {
+                    seq: a.seq,
+                    timestamp: a.timestamp,
+                    actor: a.actor,
+                    action: a.action,
+                    entity_ref: a.entity_ref,
+                    payload_sha512: a.payload_sha512,
+                    prev_hash: a.prev_hash,
+                    entry_hash: a.entry_hash,
+                    hmac_hex: a.hmac_hex,
+                })
+                .collect();
+            Ok(RpcResponse::AuditEntries(fossbooks_core::PageResponse {
+                items,
+                total: page.total,
+                offset: page.offset,
+                limit: page.limit,
+            }))
+        }
+        RpcRequest::VerifyAuditChain => {
+            let r = state.store.verify_audit_chain()?;
+            Ok(RpcResponse::ChainReport(ChainReportDto {
+                ok: r.ok,
+                entries_checked: r.entries_checked,
+                tail_seq: r.tail_seq,
+                tail_hash: r.tail_hash,
+                broken_at_seq: r.broken_at_seq,
+                reason: r.reason,
+            }))
+        }
+        RpcRequest::TriggerBackup => {
+            let name = format!("urdarbrunnr-{}.fbwbak", Utc::now().format("%Y%m%d-%H%M%S"));
+            let path = state.backup_dir.join(name);
+            let r = state.store.backup_sealed(&path, 64 * 1024 * 1024)?;
+            Ok(RpcResponse::BackupReport(BackupReportDto {
+                path: r.path,
+                bytes_written: r.bytes_written,
+                entity_count: r.entity_count,
+                audit_seq: r.audit_seq,
+                verified_decrypt: r.verified_decrypt,
+            }))
+        }
+        RpcRequest::FetchInvoiceDetail { ref_number, .. } => {
+            let page = state.store.list_invoices(fossbooks_core::PageRequest { offset: 0, limit: 500 })?;
+            if let Some(inv) = page.items.into_iter().find(|i| i.header.ref_number == ref_number) {
+                Ok(RpcResponse::InvoiceDetail(inv))
+            } else {
+                Ok(RpcResponse::Error {
+                    code: 404,
+                    message: format!("Invoice #{ref_number} not found"),
+                })
+            }
+        }
+        RpcRequest::SetWriteGuard { read_only } => Ok(RpcResponse::WriteGuardState {
+            read_only,
+            note: if read_only {
+                "Read-Only Vetting Mode active".into()
+            } else {
+                "Read/Write unlocked".into()
+            },
+        }),
+        RpcRequest::ListChatMessages => {
+            let msgs = state.chat_messages.read().unwrap().clone();
+            Ok(RpcResponse::ChatMessages(msgs))
+        }
+        RpcRequest::SendChatMessage {
+            channel,
+            to_user,
+            body,
+            attachment,
+        } => {
+            let mut msgs = state.chat_messages.write().unwrap();
+            let id = format!("msg-{}", msgs.len() + 1);
+            msgs.push(ChatMessage {
+                id,
+                timestamp: Utc::now(),
+                channel,
+                from_user: actor.to_string(),
+                to_user,
+                body,
+                attachment,
+            });
+            Ok(RpcResponse::ChatMessages(msgs.clone()))
+        }
+        RpcRequest::ClaimHandoff { message_id } => {
+            let mut msgs = state.chat_messages.write().unwrap();
+            if let Some(m) = msgs.iter_mut().find(|m| m.id == message_id) {
+                if let Some(att) = &mut m.attachment {
+                    att.status = HandoffStatus::Claimed;
+                    att.claimed_by = Some(actor.to_string());
+                }
+            }
+            Ok(RpcResponse::ChatMessages(msgs.clone()))
+        }
+        RpcRequest::CompleteHandoff { message_id } => {
+            let mut msgs = state.chat_messages.write().unwrap();
+            if let Some(m) = msgs.iter_mut().find(|m| m.id == message_id) {
+                if let Some(att) = &mut m.attachment {
+                    att.status = HandoffStatus::Completed;
+                }
+            }
+            Ok(RpcResponse::ChatMessages(msgs.clone()))
+        }
+        RpcRequest::ListDirectoryUsers | RpcRequest::SyncDirectory { .. } => {
+            let emps = state.store.list_employees()?;
+            let users: Vec<DirectoryUser> = emps
+                .into_iter()
+                .map(|e| DirectoryUser {
+                    id: e.list_id,
+                    display_name: e.name.clone(),
+                    sam_account: e.initials.to_ascii_lowercase(),
+                    upn_email: e.email,
+                    qb_username: e.name,
+                    rep_initials: e.initials,
+                    phone: e.phone,
+                    department: "Wholesale".into(),
+                    title: if e.is_sales_rep { "Sales Rep" } else { "Staff" }.into(),
+                    workstation: String::new(),
+                    sources: vec![IdentitySource::QuickBooks],
+                    is_active: e.is_active,
+                    is_sales_rep: e.is_sales_rep,
+                    can_email_invoices: true,
+                })
+                .collect();
+            let count = users.len();
+            Ok(RpcResponse::DirectoryUsers {
+                users,
+                status: DirectorySyncStatus {
+                    last_sync_at: Some(Utc::now()),
+                    qb_count: count,
+                    ad_count: 0,
+                    entra_count: 0,
+                    merged_count: count,
+                    note: "Served from FOSSBooks DB employee store".into(),
+                },
+            })
+        }
+        RpcRequest::GetDirectoryConfig => {
+            Ok(RpcResponse::DirectoryConfigState(
+                state.directory_config.read().unwrap().clone(),
+            ))
+        }
+        RpcRequest::SaveDirectoryConfig(cfg) => {
+            *state.directory_config.write().unwrap() = cfg.clone();
+            Ok(RpcResponse::DirectoryConfigState(cfg))
+        }
+        RpcRequest::EmailInvoice {
+            invoice_ref,
+            to_email,
+            ..
+        } => Ok(RpcResponse::EmailResult {
+            ok: true,
+            mode: "Server Queue".into(),
+            message: format!("Prepared Invoice #{invoice_ref} email for {to_email}"),
+        }),
+        RpcRequest::SetWriteMode(mode) => Ok(RpcResponse::WriteModeState {
+            mode,
+            note: mode.description().to_string(),
+        }),
+        RpcRequest::ListWritebackOutbox
+        | RpcRequest::PushWritebackItem { .. }
+        | RpcRequest::SkipWritebackItem { .. }
+        | RpcRequest::PushAllWritebackPending => Ok(RpcResponse::WritebackOutbox(Vec::new())),
+        RpcRequest::StartEntraOAuthLogin | RpcRequest::SignOutEntra => {
+            Ok(RpcResponse::DirectoryConfigState(
+                state.directory_config.read().unwrap().clone(),
+            ))
+        }
+        RpcRequest::RunOnboarding { action } => match action {
+            OnboardingRequest::ScanLocalQuickBooks => {
+                let rep = scan_quickbooks_environment();
+                Ok(RpcResponse::OnboardingResult {
+                    ok: true,
+                    db_path: String::new(),
+                    summary: format!(
+                        "QB installed: {} | .QBW found: {} | Exports found: {}",
+                        if rep.qb_installed { "Yes" } else { "No" },
+                        rep.qbw_files.len(),
+                        rep.iif_or_xml_files.len()
+                    ),
+                })
+            }
+            OnboardingRequest::CreateFreshCompany {
+                company_name,
+                edition,
+                data_dir,
+            } => {
+                let sum = create_fresh_urd_company(
+                    std::path::Path::new(data_dir.trim()),
+                    &company_name,
+                    &edition,
+                    actor,
+                )?;
+                Ok(RpcResponse::OnboardingResult {
+                    ok: sum.audit_ok,
+                    db_path: sum.db_path,
+                    summary: format!(
+                        "Created Urðarbrunnr v2 company '{}' ({} accounts)",
+                        sum.company_name, sum.report.accounts
+                    ),
+                })
+            }
+            OnboardingRequest::ImportQuickBooksFile {
+                file_path,
+                company_name,
+                data_dir,
+            } => {
+                let sum = import_auto_file(
+                    std::path::Path::new(data_dir.trim()),
+                    &company_name,
+                    std::path::Path::new(file_path.trim()),
+                    actor,
+                )?;
+                Ok(RpcResponse::OnboardingResult {
+                    ok: sum.audit_ok,
+                    db_path: sum.db_path,
+                    summary: format!(
+                        "Imported {}: {} customers, {} vendors, {} items, {} invoices",
+                        sum.report.source_format,
+                        sum.report.customers,
+                        sum.report.vendors,
+                        sum.report.items,
+                        sum.report.invoices
+                    ),
+                })
+            }
+        },
+        RpcRequest::Ping
+        | RpcRequest::Heartbeat { .. }
+        | RpcRequest::ListSessions
+        | RpcRequest::AcquireLock { .. }
+        | RpcRequest::ReleaseLock { .. } => Ok(RpcResponse::Ack),
+    })();
+
+    res.unwrap_or_else(|e| RpcResponse::Error {
+        code: 500,
+        message: e.to_string(),
+    })
+}
+
+pub fn build_http_router(state: Arc<ServerState>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let mut router = Router::new()
+        .route("/api/health", get(http_health))
+        .route("/api/rpc", post(http_rpc))
+        .with_state(state.clone())
+        .layer(cors);
+
+    if let Some(dir) = &state.web_dist_dir {
+        if dir.exists() {
+            router = router.fallback_service(ServeDir::new(dir));
+            return router;
+        }
+    }
+    router.route("/", get(http_web_placeholder))
+}
+
+async fn http_health(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    match state.store.metrics() {
+        Ok(m) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "company": m.company_name,
+                "audit_seq": m.audit_seq,
+                "invoices": m.invoice_count,
+            })),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn http_rpc(
+    State(state): State<Arc<ServerState>>,
+    Json(env): Json<RpcEnvelope>,
+) -> impl IntoResponse {
+    let resp = dispatch_rpc(state, env).await;
+    Json(resp)
+}
+
+async fn http_web_placeholder() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>FOSSBooks Web UI</title></head>
+<body style="font-family:Segoe UI,Arial,sans-serif;background:#ECE9D8;color:#111;padding:24px;">
+  <h2>FOSSBooks Server Running</h2>
+  <p>JSON-RPC endpoint active at <code>POST /api/rpc</code>.</p>
+  <p>Build <code>crates/fossbooks-web</code> with trunk/wasm-bindgen into <code>web-dist/</code> to serve the 1:1 egui WebAssembly UI directly from this port.</p>
+</body>
+</html>"#,
+    )
+}
+
+pub async fn serve_stream<S>(state: Arc<ServerState>, mut stream: S)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    loop {
+        let mut len_buf = [0u8; 4];
+        if stream.read_exact(&mut len_buf).await.is_err() {
+            break;
+        }
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_FRAME_BYTES {
+            break;
+        }
+        let mut body = vec![0u8; len];
+        if stream.read_exact(&mut body).await.is_err() {
+            break;
+        }
+        let resp = match serde_json::from_slice::<RpcEnvelope>(&body) {
+            Ok(env) => dispatch_rpc(state.clone(), env).await,
+            Err(e) => RpcResponse::Error {
+                code: 400,
+                message: format!("invalid rpc envelope: {e}"),
+            },
+        };
+        let Ok(frame) = encode_frame(&resp) else {
+            break;
+        };
+        if stream.write_all(&frame).await.is_err() {
+            break;
+        }
+        if stream.flush().await.is_err() {
+            break;
+        }
+    }
+}
+
+pub async fn spawn_tcp_listener(
+    state: Arc<ServerState>,
+    addr: &str,
+) -> std::io::Result<std::net::SocketAddr> {
+    let listener = TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((sock, _)) => {
+                    let st = state.clone();
+                    tokio::spawn(serve_stream(st, sock));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok(bound)
+}
+
+#[cfg(windows)]
+pub fn spawn_named_pipe_listener(state: Arc<ServerState>, pipe_name: &str) -> std::io::Result<()> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let name = pipe_name.to_string();
+    let mut server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&name)?;
+
+    tokio::spawn(async move {
+        loop {
+            if server.connect().await.is_err() {
+                break;
+            }
+            let connected = server;
+            let st = state.clone();
+            tokio::spawn(serve_stream(st, connected));
+            match ServerOptions::new().create(&name) {
+                Ok(next) => server = next,
+                Err(_) => break,
+            }
+        }
+    });
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn spawn_unix_socket_listener(state: Arc<ServerState>, sock_path: &str) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(sock_path);
+    let listener = tokio::net::UnixListener::bind(sock_path)?;
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let st = state.clone();
+                    tokio::spawn(serve_stream(st, stream));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fossbooks_core::starter::demo_dataset;
+    use fossbooks_core::{Money, TxnKind};
+    use fossbooks_urd::DerivedKeys;
+
+    async fn pipe_or_tcp_roundtrip(
+        pipe_or_addr: &str,
+        use_pipe: bool,
+        env: &RpcEnvelope,
+    ) -> RpcResponse {
+        let frame = encode_frame(env).unwrap();
+        #[cfg(windows)]
+        if use_pipe {
+            use tokio::net::windows::named_pipe::ClientOptions;
+            let mut client = ClientOptions::new().open(pipe_or_addr).unwrap();
+            client.write_all(&frame).await.unwrap();
+            client.flush().await.unwrap();
+            let mut lbuf = [0u8; 4];
+            client.read_exact(&mut lbuf).await.unwrap();
+            let len = u32::from_le_bytes(lbuf) as usize;
+            let mut rbuf = vec![0u8; len];
+            client.read_exact(&mut rbuf).await.unwrap();
+            return serde_json::from_slice(&rbuf).unwrap();
+        }
+        let _ = use_pipe;
+        let mut client = tokio::net::TcpStream::connect(pipe_or_addr).await.unwrap();
+        client.write_all(&frame).await.unwrap();
+        client.flush().await.unwrap();
+        let mut lbuf = [0u8; 4];
+        client.read_exact(&mut lbuf).await.unwrap();
+        let len = u32::from_le_bytes(lbuf) as usize;
+        let mut rbuf = vec![0u8; len];
+        client.read_exact(&mut rbuf).await.unwrap();
+        serde_json::from_slice(&rbuf).unwrap()
+    }
+
+    #[tokio::test]
+    async fn server_named_pipe_and_http_invoice_flow() {
+        let keys = DerivedKeys::from_passphrase_for_test("db-test-secret").unwrap();
+        let store = Arc::new(UrdStore::open_in_memory(keys).unwrap());
+        let seed = demo_dataset();
+        store.seed_if_empty(&seed, "server-init").unwrap();
+
+        let state = Arc::new(ServerState::new(
+            store.clone(),
+            std::env::temp_dir().join("fossbooks_test_bak"),
+            None,
+        ));
+
+        let tcp_addr = spawn_tcp_listener(state.clone(), "127.0.0.1:0").await.unwrap();
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let router = build_http_router(state.clone());
+        tokio::spawn(async move {
+            axum::serve(http_listener, router).await.unwrap();
+        });
+
+        #[cfg(windows)]
+        let pipe_name = format!(r"\\.\pipe\fossbooks-test-{}", uuid::Uuid::new_v4());
+        #[cfg(windows)]
+        spawn_named_pipe_listener(state.clone(), &pipe_name).unwrap();
+
+        // 1. Ping over Named Pipe (Windows) or TCP
+        #[cfg(windows)]
+        let target = pipe_name.as_str();
+        #[cfg(not(windows))]
+        let target = &tcp_addr.to_string();
+
+        let pong = pipe_or_tcp_roundtrip(
+            target,
+            cfg!(windows),
+            &RpcEnvelope {
+                request_id: 1,
+                actor: "alex.morgan".into(),
+                session_id: "sess-rds-1".into(),
+                auth: None,
+                payload: RpcRequest::Ping,
+            },
+        )
+        .await;
+        assert!(matches!(pong, RpcResponse::Pong { .. }));
+
+        // 2. Post an invoice over Named Pipe / stream
+        let mut new_inv = seed.invoices[0].clone();
+        new_inv.header.txn_id = "inv-pipe-test".into();
+        new_inv.header.ref_number = "36699".into();
+        new_inv.header.kind = TxnKind::Invoice;
+        new_inv.applied_payments = Money::ZERO;
+        new_inv.balance_remaining = new_inv.total;
+
+        let posted = pipe_or_tcp_roundtrip(
+            target,
+            cfg!(windows),
+            &RpcEnvelope {
+                request_id: 2,
+                actor: "alex.morgan".into(),
+                session_id: "sess-rds-1".into(),
+                auth: None,
+                payload: RpcRequest::PostInvoice(new_inv.clone()),
+            },
+        )
+        .await;
+        assert!(matches!(posted, RpcResponse::InvoicePosted(_)));
+
+        // 3. Query metrics over TCP/HTTP to verify live update + audit chain
+        let metrics = pipe_or_tcp_roundtrip(
+            &tcp_addr.to_string(),
+            false,
+            &RpcEnvelope {
+                request_id: 3,
+                actor: "web-user".into(),
+                session_id: "sess-web-1".into(),
+                auth: None,
+                payload: RpcRequest::GetMetrics,
+            },
+        )
+        .await;
+        match metrics {
+            RpcResponse::Metrics(m) => {
+                assert_eq!(m.invoice_count, 3);
+                assert_eq!(m.audit_seq, 2);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // 4. Verify HTTP /api/health returns 200 OK
+        let mut http_sock = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+        http_sock
+            .write_all(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp_bytes = Vec::new();
+        http_sock.read_to_end(&mut resp_bytes).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_bytes);
+        assert!(resp_str.contains("200 OK"), "unexpected http response: {resp_str}");
+
+        // 5. Verify SHA-512 audit chain is intact
+        let chain = store.verify_audit_chain().unwrap();
+        assert!(chain.ok);
+        assert_eq!(chain.entries_checked, 2);
+    }
+}

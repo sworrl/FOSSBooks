@@ -1,0 +1,156 @@
+pub mod ir;
+pub mod pdf;
+pub mod win_gdi;
+
+pub use ir::{
+    build_check_doc, build_customer_statement_doc, build_invoice_doc, build_pick_list_doc,
+    build_purchase_order_doc, build_report_doc, build_sales_order_doc, DrawOp, PrintDoc, PrintPage,
+    TextAlign,
+};
+pub use pdf::render_pdf;
+pub use win_gdi::{list_windows_printers, print_doc_win32, save_and_open_pdf, PrinterInfo};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use fossbooks_core::{Address, Invoice, LineItem, Money, TxnHeader, TxnKind};
+
+    #[test]
+    fn invoice_43_lines_paginates_and_renders_valid_pdf() {
+        let mut lines = Vec::new();
+        for i in 1..=43 {
+            lines.push(LineItem {
+                line_id: format!("l-{i}"),
+                item_id: format!("it-{i}"),
+                item_name: format!("Produce Item #{i:02}"),
+                description: format!("Fresh Wholesale Pack #{i}"),
+                qty_millis: 2000,
+                uom: "Case".into(),
+                rate: Money(1550),
+                amount: Money(3100),
+                taxable: false,
+                lot_number: format!("LOT-{i:03}"),
+                site_name: "Cooler 1".into(),
+                invoiced_qty_millis: 2000,
+                class_name: "Wholesale".into(),
+            });
+        }
+        let inv = Invoice {
+            header: TxnHeader {
+                txn_id: "txn-test-43".into(),
+                edit_sequence: 1,
+                kind: TxnKind::Invoice,
+                ref_number: "XPAUM4".into(),
+                txn_date: Utc::now().date_naive(),
+                due_date: None,
+                ship_date: None,
+                entity_id: "cust-1".into(),
+                entity_name: "Steel Center Vo-Tech".into(),
+                account_id: "acct-ar".into(),
+                class_name: "Wholesale".into(),
+                po_number: "PO-889".into(),
+                terms_name: "30 DAYS".into(),
+                sales_rep: "AM".into(),
+                ship_via: "Company Fleet".into(),
+                fob: "Pittsburgh".into(),
+                memo: String::new(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                is_closed: false,
+            },
+            bill_address: Address {
+                addr1: "565 Lewis Run Road".into(),
+                city: "Jefferson Hills".into(),
+                state: "PA".into(),
+                postal_code: "15025".into(),
+                ..Default::default()
+            },
+            ship_address: Address::default(),
+            template_name: "WHOLESALE INVOICE".into(),
+            lines,
+            subtotal: Money(43 * 3100),
+            tax_rate_bps: 0,
+            tax_amount: Money::ZERO,
+            total: Money(43 * 3100),
+            applied_payments: Money::ZERO,
+            balance_remaining: Money(43 * 3100),
+            customer_message: "Thank you for your business.".into(),
+            source_sales_order_id: None,
+        };
+
+        let doc = build_invoice_doc("Northwind Wholesale Supply", &inv);
+        assert!(doc.pages.len() >= 2, "43 lines must span at least 2 pages");
+        let pdf_bytes = render_pdf(&doc);
+        let text = String::from_utf8_lossy(&pdf_bytes);
+        assert!(text.starts_with("%PDF-1.4"));
+        assert!(text.contains("Steel Center Vo-Tech"));
+        assert!(text.contains("Page 2 of"));
+        assert!(text.trim_end().ends_with("%%EOF"));
+    }
+
+    #[test]
+    fn report_picklist_and_check_emit_valid_pdfs() {
+        use fossbooks_core::reports::{generate_report, ReportInput, ReportKind};
+        use fossbooks_core::starter::demo_dataset;
+        use fossbooks_core::{CheckTxn, ExpenseLine};
+        let ds = demo_dataset();
+        let inp = ReportInput {
+            company_name: &ds.company_name,
+            as_of: Utc::now().date_naive(),
+            accounts: &ds.accounts,
+            customers: &ds.customers,
+            vendors: &ds.vendors,
+            items: &ds.items,
+            invoices: &ds.invoices,
+            sales_orders: &ds.sales_orders,
+            purchase_orders: &ds.purchase_orders,
+            bills: &[],
+        };
+        let rep = generate_report(ReportKind::TrialBalance, &inp);
+        let r_pdf = render_pdf(&build_report_doc(&ds.company_name, &rep));
+        assert!(r_pdf.starts_with(b"%PDF-1.4"));
+
+        let pl_pdf = render_pdf(&build_pick_list_doc(&ds.company_name, &ds.sales_orders[0], false));
+        assert!(pl_pdf.starts_with(b"%PDF-1.4"));
+
+        let chk = CheckTxn {
+            header: TxnHeader {
+                txn_id: "c-1".into(),
+                edit_sequence: 1,
+                kind: TxnKind::Check,
+                ref_number: "1055".into(),
+                txn_date: Utc::now().date_naive(),
+                due_date: None,
+                ship_date: None,
+                entity_id: "v-1".into(),
+                entity_name: "Power Co".into(),
+                account_id: "acct-checking".into(),
+                class_name: String::new(),
+                po_number: String::new(),
+                terms_name: String::new(),
+                sales_rep: String::new(),
+                ship_via: String::new(),
+                fob: String::new(),
+                memo: "Electric".into(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                is_closed: false,
+            },
+            bank_account_id: "acct-checking".into(),
+            payee_name: "Power Co".into(),
+            expense_lines: vec![ExpenseLine {
+                account_id: "acct-utilities".into(),
+                account_name: "Utilities".into(),
+                amount: Money(14250),
+                memo: "November power".into(),
+                class_name: String::new(),
+            }],
+            item_lines: Vec::new(),
+            total: Money(14250),
+            to_be_printed: true,
+        };
+        let c_pdf = render_pdf(&build_check_doc(&ds.company_name, &chk));
+        assert!(c_pdf.starts_with(b"%PDF-1.4"));
+    }
+}

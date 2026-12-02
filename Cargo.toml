@@ -1,0 +1,78 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fossbooks-core",
+    "crates/fossbooks-urd",
+    "crates/fossbooks-print",
+    "crates/fossbooks-proto",
+    "crates/fossbooks-db",
+    "crates/fossbooks-ui",
+    "crates/fossbooks-desktop",
+    "crates/fossbooks-launcher",
+    "crates/fossbooks-web",
+    "crates/fossbooks-setup",
+]
+
+[workspace.package]
+version = "27.1.4"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+fossbooks-core = { path = "crates/fossbooks-core" }
+fossbooks-urd = { path = "crates/fossbooks-urd" }
+fossbooks-print = { path = "crates/fossbooks-print" }
+fossbooks-proto = { path = "crates/fossbooks-proto" }
+fossbooks-ui = { path = "crates/fossbooks-ui" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+redb = "2"
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+hmac = "0.12"
+rand = "0.8"
+subtle = "2"
+zeroize = { version = "1", features = ["derive"] }
+hex = "0.4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
+
+egui = "0.31"
+egui_extras = "0.31"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = "0.3"
+js-sys = "0.3"
+
+windows-sys = { version = "0.59", features = [
+    "Win32_Security_Cryptography",
+    "Win32_Security_Authorization",
+    "Win32_Security",
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    "Win32_Storage_FileSystem",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

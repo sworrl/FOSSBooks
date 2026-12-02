@@ -1,0 +1,28 @@
+[package]
+name = "fossbooks-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fossbooks"
+path = "src/main.rs"
+
+[dependencies]
+fossbooks-core.workspace = true
+fossbooks-urd.workspace = true
+fossbooks-print.workspace = true
+fossbooks-proto.workspace = true
+fossbooks-ui.workspace = true
+eframe.workspace = true
+egui.workspace = true
+image.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "fossbooks-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fossbooks-launcher"
+path = "src/main.rs"
+
+[dependencies]
+fossbooks-core.workspace = true
+eframe.workspace = true
+egui.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "fossbooks-urd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fossbooks-core.workspace = true
+redb.workspace = true
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+rand.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+hex.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

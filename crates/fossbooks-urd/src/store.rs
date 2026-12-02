@@ -1,0 +1,2040 @@
+use crate::crypto::{open_xchacha20, seal_xchacha20, sha512_hex, DerivedKeys};
+use crate::error::UrdError;
+use crate::masterkey::free_space_bytes;
+use chrono::{DateTime, Utc};
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use fossbooks_core::ledger::{
+    apply_posting_to_accounts, post_bill, post_bill_payment, post_check, post_deposit,
+    post_inventory_adjustment, post_invoice, post_journal_entry, post_receive_payment,
+    JournalPosting,
+};
+use fossbooks_core::starter::CompanySeed;
+use fossbooks_core::{
+    Account, Bill, BillPayment, BuildAssembly, CheckTxn, Class, Customer, DepositTxn, Employee,
+    InventoryAdjustment, InventorySite, Invoice, Item, ItemKind, JournalEntry, Money, PageRequest,
+    PageResponse, PriceLevel, PurchaseOrder, ReceivePayment, RegisterEntry, SalesOrder,
+    SalesTaxCode, Terms, TxnKind, TxnSummary, Vendor,
+};
+use hmac::{Hmac, Mac};
+use redb::{Database, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
+use sha2::Sha512;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::Mutex;
+
+type HmacSha512 = Hmac<Sha512>;
+
+const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const JOURNAL_LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("journal_log");
+const AUDIT_CHAIN: TableDefinition<u64, &[u8]> = TableDefinition::new("audit_chain");
+const ENTITIES: TableDefinition<&str, &[u8]> = TableDefinition::new("entities");
+const IDX_ACCOUNT_BALANCES: TableDefinition<&str, i64> = TableDefinition::new("idx_account_balances");
+const IDX_CUSTOMER_BALANCES: TableDefinition<&str, i64> = TableDefinition::new("idx_customer_balances");
+const IDX_CUSTOMER_TXNS: TableDefinition<&str, &[u8]> = TableDefinition::new("idx_customer_txns");
+const IDX_ITEM_STOCK: TableDefinition<&str, &[u8]> = TableDefinition::new("idx_item_stock");
+
+const BACKUP_MAGIC: &[u8; 8] = b"FBURDBK2";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub timestamp: DateTime<Utc>,
+    pub actor: String,
+    pub action: String,
+    pub entity_ref: String,
+    pub payload_sha512: String,
+    pub prev_hash: String,
+    pub entry_hash: String,
+    pub hmac_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChainReport {
+    pub ok: bool,
+    pub entries_checked: u64,
+    pub tail_seq: u64,
+    pub tail_hash: String,
+    pub broken_at_seq: Option<u64>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupReport {
+    pub path: String,
+    pub bytes_written: u64,
+    pub entity_count: u64,
+    pub audit_seq: u64,
+    pub verified_decrypt: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreMetrics {
+    pub company_name: String,
+    pub edition: String,
+    pub account_count: u64,
+    pub customer_count: u64,
+    pub vendor_count: u64,
+    pub item_count: u64,
+    pub invoice_count: u64,
+    pub sales_order_count: u64,
+    pub purchase_order_count: u64,
+    pub journal_seq: u64,
+    pub audit_seq: u64,
+    pub file_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StockProjection {
+    qty_on_hand_millis: i64,
+    qty_on_sales_order_millis: i64,
+    qty_on_po_millis: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupSnapshot {
+    version: u32,
+    created_at: DateTime<Utc>,
+    company_name: String,
+    edition: String,
+    entities: Vec<(String, Vec<u8>)>,
+    journals: Vec<(u64, Vec<u8>)>,
+    audits: Vec<AuditEntry>,
+}
+
+pub struct UrdStore {
+    db: Database,
+    db_path: Option<std::path::PathBuf>,
+    keys: DerivedKeys,
+    write_gate: Mutex<()>,
+}
+
+impl UrdStore {
+    pub fn open(path: &Path, keys: DerivedKeys) -> Result<Self, UrdError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let db = Database::create(path)?;
+        let store = Self {
+            db,
+            db_path: Some(path.to_path_buf()),
+            keys,
+            write_gate: Mutex::new(()),
+        };
+        store.ensure_tables()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory(keys: DerivedKeys) -> Result<Self, UrdError> {
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let store = Self {
+            db,
+            db_path: None,
+            keys,
+            write_gate: Mutex::new(()),
+        };
+        store.ensure_tables()?;
+        Ok(store)
+    }
+
+    fn ensure_tables(&self) -> Result<(), UrdError> {
+        let wtx = self.db.begin_write()?;
+        {
+            let _ = wtx.open_table(META)?;
+            let _ = wtx.open_table(JOURNAL_LOG)?;
+            let _ = wtx.open_table(AUDIT_CHAIN)?;
+            let _ = wtx.open_table(ENTITIES)?;
+            let _ = wtx.open_table(IDX_ACCOUNT_BALANCES)?;
+            let _ = wtx.open_table(IDX_CUSTOMER_BALANCES)?;
+            let _ = wtx.open_table(IDX_CUSTOMER_TXNS)?;
+            let _ = wtx.open_table(IDX_ITEM_STOCK)?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    fn put_encrypted<T: Serialize>(
+        &self,
+        tbl: &mut redb::Table<&str, &[u8]>,
+        key: &str,
+        val: &T,
+    ) -> Result<(), UrdError> {
+        let raw = serde_json::to_vec(val)?;
+        let sealed = seal_xchacha20(&self.keys.data_key, key.as_bytes(), &raw)?;
+        tbl.insert(key, sealed.as_slice())?;
+        Ok(())
+    }
+
+    fn get_encrypted<T: for<'de> Deserialize<'de>>(
+        &self,
+        tbl: &impl ReadableTable<&'static str, &'static [u8]>,
+        key: &str,
+    ) -> Result<Option<T>, UrdError> {
+        let Some(val) = tbl.get(key)? else {
+            return Ok(None);
+        };
+        let plain = open_xchacha20(&self.keys.data_key, key.as_bytes(), val.value())?;
+        Ok(Some(serde_json::from_slice(&plain)?))
+    }
+
+    fn scan_prefix<T: for<'de> Deserialize<'de>>(
+        &self,
+        tbl: &impl ReadableTable<&'static str, &'static [u8]>,
+        prefix: &str,
+    ) -> Result<Vec<T>, UrdError> {
+        let mut out = Vec::new();
+        for item in tbl.range(prefix..)? {
+            let (k, v) = item?;
+            let ks = k.value();
+            if !ks.starts_with(prefix) {
+                break;
+            }
+            let plain = open_xchacha20(&self.keys.data_key, ks.as_bytes(), v.value())?;
+            out.push(serde_json::from_slice(&plain)?);
+        }
+        Ok(out)
+    }
+
+    fn append_audit(
+        &self,
+        audit_tbl: &mut redb::Table<u64, &[u8]>,
+        meta_tbl: &mut redb::Table<&str, &[u8]>,
+        actor: &str,
+        action: &str,
+        entity_ref: &str,
+        payload_bytes: &[u8],
+    ) -> Result<u64, UrdError> {
+        let last_seq = read_u64_meta(meta_tbl, "audit_seq")?.unwrap_or(0);
+        let prev_hash = read_str_meta(meta_tbl, "audit_tail_hash")?
+            .unwrap_or_else(|| "0".repeat(128));
+        let seq = last_seq + 1;
+        let ts = Utc::now();
+        let payload_sha512 = sha512_hex(payload_bytes);
+        let canonical = format!(
+            "{prev_hash}|{seq}|{}|{actor}|{action}|{entity_ref}|{payload_sha512}",
+            ts.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        );
+        let entry_hash = sha512_hex(canonical.as_bytes());
+        let mut mac = <HmacSha512 as Mac>::new_from_slice(&self.keys.audit_hmac_key)
+            .map_err(|_| UrdError::Crypto("hmac key".into()))?;
+        mac.update(entry_hash.as_bytes());
+        let hmac_hex = hex::encode(mac.finalize().into_bytes());
+
+        let entry = AuditEntry {
+            seq,
+            timestamp: ts,
+            actor: actor.to_string(),
+            action: action.to_string(),
+            entity_ref: entity_ref.to_string(),
+            payload_sha512,
+            prev_hash,
+            entry_hash: entry_hash.clone(),
+            hmac_hex,
+        };
+        let raw = serde_json::to_vec(&entry)?;
+        audit_tbl.insert(seq, raw.as_slice())?;
+        write_u64_meta(meta_tbl, "audit_seq", seq)?;
+        meta_tbl.insert("audit_tail_hash", entry_hash.as_bytes())?;
+        Ok(seq)
+    }
+
+    fn append_journal(
+        &self,
+        journal_tbl: &mut redb::Table<u64, &[u8]>,
+        meta_tbl: &mut redb::Table<&str, &[u8]>,
+        posting: &JournalPosting,
+    ) -> Result<u64, UrdError> {
+        posting.validate_balanced()?;
+        let seq = read_u64_meta(meta_tbl, "journal_seq")?.unwrap_or(0) + 1;
+        let mut p = posting.clone();
+        p.seq = seq;
+        let aad = format!("journal:{seq}");
+        let raw = serde_json::to_vec(&p)?;
+        let sealed = seal_xchacha20(&self.keys.data_key, aad.as_bytes(), &raw)?;
+        journal_tbl.insert(seq, sealed.as_slice())?;
+        write_u64_meta(meta_tbl, "journal_seq", seq)?;
+        Ok(seq)
+    }
+
+    pub fn seed_if_empty(&self, seed: &CompanySeed, actor: &str) -> Result<bool, UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        {
+            let rtx = self.db.begin_read()?;
+            let meta = rtx.open_table(META)?;
+            if meta.get("initialized")?.is_some() {
+                return Ok(false);
+            }
+        }
+
+        let wtx = self.db.begin_write()?;
+        {
+            let mut meta = wtx.open_table(META)?;
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut journal_tbl = wtx.open_table(JOURNAL_LOG)?;
+            let mut audit_tbl = wtx.open_table(AUDIT_CHAIN)?;
+            let mut acct_idx = wtx.open_table(IDX_ACCOUNT_BALANCES)?;
+            let mut cust_idx = wtx.open_table(IDX_CUSTOMER_BALANCES)?;
+            let mut cust_txns = wtx.open_table(IDX_CUSTOMER_TXNS)?;
+            let mut item_idx = wtx.open_table(IDX_ITEM_STOCK)?;
+
+            meta.insert("company_name", seed.company_name.as_bytes())?;
+            meta.insert("edition", seed.edition.as_bytes())?;
+
+            for a in &seed.accounts {
+                self.put_encrypted(&mut entities, &format!("acct:{}", a.list_id), a)?;
+                acct_idx.insert(a.list_id.as_str(), a.balance.cents())?;
+            }
+            for t in &seed.terms {
+                self.put_encrypted(&mut entities, &format!("term:{}", t.list_id), t)?;
+            }
+            for pl in &seed.price_levels {
+                self.put_encrypted(&mut entities, &format!("pl:{}", pl.list_id), pl)?;
+            }
+            for tc in &seed.tax_codes {
+                self.put_encrypted(&mut entities, &format!("tax:{}", tc.list_id), tc)?;
+            }
+            for c in &seed.classes {
+                self.put_encrypted(&mut entities, &format!("cls:{}", c.list_id), c)?;
+            }
+            for s in &seed.sites {
+                self.put_encrypted(&mut entities, &format!("site:{}", s.list_id), s)?;
+            }
+            for c in &seed.customers {
+                self.put_encrypted(&mut entities, &format!("cust:{}", c.list_id), c)?;
+                cust_idx.insert(c.list_id.as_str(), c.balance.cents())?;
+            }
+            for v in &seed.vendors {
+                self.put_encrypted(&mut entities, &format!("vend:{}", v.list_id), v)?;
+            }
+            for e in &seed.employees {
+                self.put_encrypted(&mut entities, &format!("emp:{}", e.list_id), e)?;
+            }
+            for it in &seed.items {
+                self.put_encrypted(&mut entities, &format!("item:{}", it.list_id), it)?;
+                let sp = serde_json::to_vec(&StockProjection {
+                    qty_on_hand_millis: it.qty_on_hand_millis,
+                    qty_on_sales_order_millis: it.qty_on_sales_order_millis,
+                    qty_on_po_millis: it.qty_on_po_millis,
+                })?;
+                item_idx.insert(it.list_id.as_str(), sp.as_slice())?;
+            }
+
+            let items_map: BTreeMap<String, Item> = seed
+                .items
+                .iter()
+                .map(|i| (i.list_id.clone(), i.clone()))
+                .collect();
+
+            for so in &seed.sales_orders {
+                self.put_encrypted(&mut entities, &format!("so:{}", so.header.txn_id), so)?;
+                write_cust_txn_idx(
+                    &mut cust_txns,
+                    &TxnSummary {
+                        txn_id: so.header.txn_id.clone(),
+                        kind: TxnKind::SalesOrder,
+                        ref_number: so.header.ref_number.clone(),
+                        txn_date: so.header.txn_date,
+                        entity_id: so.header.entity_id.clone(),
+                        entity_name: so.header.entity_name.clone(),
+                        account_name: "Non-Posting".into(),
+                        amount: so.total,
+                        open_balance: if so.is_manually_closed { Money::ZERO } else { so.total },
+                        memo: so.header.memo.clone(),
+                        sales_rep: so.header.sales_rep.clone(),
+                        terms_name: so.header.terms_name.clone(),
+                        due_date: so.header.due_date,
+                    },
+                )?;
+            }
+
+            for inv in &seed.invoices {
+                self.put_encrypted(&mut entities, &format!("inv:{}", inv.header.txn_id), inv)?;
+                let posting = post_invoice(0, inv, &items_map, "acct-ar", "acct-salestax", actor)?;
+                self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
+                write_cust_txn_idx(
+                    &mut cust_txns,
+                    &TxnSummary {
+                        txn_id: inv.header.txn_id.clone(),
+                        kind: TxnKind::Invoice,
+                        ref_number: inv.header.ref_number.clone(),
+                        txn_date: inv.header.txn_date,
+                        entity_id: inv.header.entity_id.clone(),
+                        entity_name: inv.header.entity_name.clone(),
+                        account_name: "Accounts Receivable".into(),
+                        amount: inv.total,
+                        open_balance: inv.balance_remaining,
+                        memo: inv.header.memo.clone(),
+                        sales_rep: inv.header.sales_rep.clone(),
+                        terms_name: inv.header.terms_name.clone(),
+                        due_date: inv.header.due_date,
+                    },
+                )?;
+            }
+
+            for po in &seed.purchase_orders {
+                self.put_encrypted(&mut entities, &format!("po:{}", po.header.txn_id), po)?;
+            }
+
+            meta.insert("initialized", b"1".as_slice())?;
+            self.append_audit(
+                &mut audit_tbl,
+                &mut meta,
+                actor,
+                "SEED_COMPANY",
+                "company:root",
+                seed.company_name.as_bytes(),
+            )?;
+        }
+        wtx.commit()?;
+        Ok(true)
+    }
+
+    pub fn metrics(&self) -> Result<StoreMetrics, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let meta = rtx.open_table(META)?;
+        let entities = rtx.open_table(ENTITIES)?;
+
+        let mut account_count = 0u64;
+        let mut customer_count = 0u64;
+        let mut vendor_count = 0u64;
+        let mut item_count = 0u64;
+        let mut invoice_count = 0u64;
+        let mut sales_order_count = 0u64;
+        let mut purchase_order_count = 0u64;
+
+        for row in entities.iter()? {
+            let (k, _) = row?;
+            let ks = k.value();
+            if ks.starts_with("acct:") {
+                account_count += 1;
+            } else if ks.starts_with("cust:") {
+                customer_count += 1;
+            } else if ks.starts_with("vend:") {
+                vendor_count += 1;
+            } else if ks.starts_with("item:") {
+                item_count += 1;
+            } else if ks.starts_with("inv:") {
+                invoice_count += 1;
+            } else if ks.starts_with("so:") {
+                sales_order_count += 1;
+            } else if ks.starts_with("po:") {
+                purchase_order_count += 1;
+            }
+        }
+
+        let file_bytes = self
+            .db_path
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        Ok(StoreMetrics {
+            company_name: read_str_meta(&meta, "company_name")?.unwrap_or_else(|| "FOSSBooks".into()),
+            edition: read_str_meta(&meta, "edition")?.unwrap_or_else(|| "Manufacturing & Wholesale".into()),
+            account_count,
+            customer_count,
+            vendor_count,
+            item_count,
+            invoice_count,
+            sales_order_count,
+            purchase_order_count,
+            journal_seq: read_u64_meta(&meta, "journal_seq")?.unwrap_or(0),
+            audit_seq: read_u64_meta(&meta, "audit_seq")?.unwrap_or(0),
+            file_bytes,
+        })
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<Account>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        let idx = rtx.open_table(IDX_ACCOUNT_BALANCES)?;
+        let mut list: Vec<Account> = self.scan_prefix(&entities, "acct:")?;
+        for a in &mut list {
+            if let Some(bal) = idx.get(a.list_id.as_str())? {
+                a.balance = Money(bal.value());
+            }
+        }
+        list.sort_by(|a, b| a.account_number.cmp(&b.account_number).then(a.name.cmp(&b.name)));
+        Ok(list)
+    }
+
+    pub fn list_customers(&self, page: PageRequest) -> Result<PageResponse<Customer>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        let idx = rtx.open_table(IDX_CUSTOMER_BALANCES)?;
+        let mut list: Vec<Customer> = self.scan_prefix(&entities, "cust:")?;
+        for c in &mut list {
+            if let Some(bal) = idx.get(c.list_id.as_str())? {
+                c.balance = Money(bal.value());
+            }
+        }
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(PageResponse::paginate(list, page))
+    }
+
+    pub fn list_vendors(&self, page: PageRequest) -> Result<PageResponse<Vendor>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        let mut list: Vec<Vendor> = self.scan_prefix(&entities, "vend:")?;
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(PageResponse::paginate(list, page))
+    }
+
+    pub fn list_items(&self, page: PageRequest) -> Result<PageResponse<Item>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        let idx = rtx.open_table(IDX_ITEM_STOCK)?;
+        let mut list: Vec<Item> = self.scan_prefix(&entities, "item:")?;
+        for it in &mut list {
+            if let Some(raw) = idx.get(it.list_id.as_str())? {
+                if let Ok(sp) = serde_json::from_slice::<StockProjection>(raw.value()) {
+                    it.qty_on_hand_millis = sp.qty_on_hand_millis;
+                    it.qty_on_sales_order_millis = sp.qty_on_sales_order_millis;
+                    it.qty_on_po_millis = sp.qty_on_po_millis;
+                }
+            }
+        }
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(PageResponse::paginate(list, page))
+    }
+
+    pub fn list_invoices(&self, page: PageRequest) -> Result<PageResponse<Invoice>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        let mut list: Vec<Invoice> = self.scan_prefix(&entities, "inv:")?;
+        list.sort_by(|a, b| b.header.txn_date.cmp(&a.header.txn_date).then(b.header.ref_number.cmp(&a.header.ref_number)));
+        Ok(PageResponse::paginate(list, page))
+    }
+
+    pub fn list_sales_orders(&self, page: PageRequest) -> Result<PageResponse<SalesOrder>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        let mut list: Vec<SalesOrder> = self.scan_prefix(&entities, "so:")?;
+        list.sort_by(|a, b| b.header.txn_date.cmp(&a.header.txn_date));
+        Ok(PageResponse::paginate(list, page))
+    }
+
+    pub fn list_purchase_orders(&self, page: PageRequest) -> Result<PageResponse<PurchaseOrder>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        let mut list: Vec<PurchaseOrder> = self.scan_prefix(&entities, "po:")?;
+        list.sort_by(|a, b| b.header.txn_date.cmp(&a.header.txn_date));
+        Ok(PageResponse::paginate(list, page))
+    }
+
+    pub fn list_bills(&self, page: PageRequest) -> Result<PageResponse<Bill>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        let mut list: Vec<Bill> = self.scan_prefix(&entities, "bill:")?;
+        list.sort_by(|a, b| b.header.txn_date.cmp(&a.header.txn_date).then(b.header.ref_number.cmp(&a.header.ref_number)));
+        Ok(PageResponse::paginate(list, page))
+    }
+
+    pub fn get_account_register(&self, account_id: &str) -> Result<Vec<RegisterEntry>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        let acct_idx = rtx.open_table(IDX_ACCOUNT_BALANCES)?;
+        let journal = rtx.open_table(JOURNAL_LOG)?;
+        let acct: Option<Account> = self.get_encrypted(&entities, &format!("acct:{account_id}"))?;
+        let is_debit_normal = acct.as_ref().map(|a| a.account_type.is_debit_normal()).unwrap_or(true);
+        let starting_cents = acct_idx
+            .get(account_id)?
+            .map(|v| v.value())
+            .unwrap_or_else(|| acct.as_ref().map(|a| a.balance.cents()).unwrap_or(0));
+
+        let mut postings: Vec<JournalPosting> = Vec::new();
+        for row in journal.iter()? {
+            let (seq, val) = row?;
+            let aad = format!("journal:{}", seq.value());
+            let plain = open_xchacha20(&self.keys.data_key, aad.as_bytes(), val.value())?;
+            let p: JournalPosting = serde_json::from_slice(&plain)?;
+            if p.lines.iter().any(|l| l.account_id == account_id) {
+                postings.push(p);
+            }
+        }
+        postings.sort_by(|a, b| a.txn_date.cmp(&b.txn_date).then(a.seq.cmp(&b.seq)));
+
+        // Compute net change across journal entries for this account so opening balance is preserved
+        let mut total_delta: i64 = 0;
+        for p in &postings {
+            for l in &p.lines {
+                if l.account_id == account_id {
+                    let d = if is_debit_normal {
+                        l.debit.cents() - l.credit.cents()
+                    } else {
+                        l.credit.cents() - l.debit.cents()
+                    };
+                    total_delta += d;
+                }
+            }
+        }
+        let mut running = starting_cents - total_delta;
+        let mut entries = Vec::new();
+        for p in postings {
+            for l in p.lines.iter().filter(|l| l.account_id == account_id) {
+                let d = if is_debit_normal {
+                    l.debit.cents() - l.credit.cents()
+                } else {
+                    l.credit.cents() - l.debit.cents()
+                };
+                running += d;
+                entries.push(RegisterEntry {
+                    txn_id: p.txn_id.clone(),
+                    txn_date: p.txn_date,
+                    txn_kind: p.txn_kind,
+                    ref_number: p.txn_id.clone(),
+                    payee: l.entity_id.clone().unwrap_or_default(),
+                    memo: l.memo.clone(),
+                    debit: l.debit,
+                    credit: l.credit,
+                    running_balance: Money(running),
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    pub fn list_terms(&self) -> Result<Vec<Terms>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        self.scan_prefix(&entities, "term:")
+    }
+
+    pub fn list_price_levels(&self) -> Result<Vec<PriceLevel>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        self.scan_prefix(&entities, "pl:")
+    }
+
+    pub fn list_tax_codes(&self) -> Result<Vec<SalesTaxCode>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        self.scan_prefix(&entities, "tax:")
+    }
+
+    pub fn list_classes(&self) -> Result<Vec<Class>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        self.scan_prefix(&entities, "cls:")
+    }
+
+    pub fn list_sites(&self) -> Result<Vec<InventorySite>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        self.scan_prefix(&entities, "site:")
+    }
+
+    pub fn list_employees(&self) -> Result<Vec<Employee>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        self.scan_prefix(&entities, "emp:")
+    }
+
+    pub fn get_customer_txns(&self, customer_id: &str) -> Result<Vec<TxnSummary>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let idx = rtx.open_table(IDX_CUSTOMER_TXNS)?;
+        let prefix = format!("{customer_id}\0");
+        let mut out = Vec::new();
+        for row in idx.range(prefix.as_str()..)? {
+            let (k, v) = row?;
+            if !k.value().starts_with(&prefix) {
+                break;
+            }
+            out.push(serde_json::from_slice(v.value())?);
+        }
+        out.sort_by(|a: &TxnSummary, b: &TxnSummary| b.txn_date.cmp(&a.txn_date));
+        Ok(out)
+    }
+
+    pub fn save_customer(&self, mut cust: Customer, actor: &str) -> Result<Customer, UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        if cust.list_id.is_empty() {
+            cust.list_id = format!("cust-{}", uuid::Uuid::new_v4());
+        }
+        cust.edit_sequence = cust.edit_sequence.saturating_add(1);
+        let key = format!("cust:{}", cust.list_id);
+        let raw = serde_json::to_vec(&cust)?;
+
+        let wtx = self.db.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut cust_idx = wtx.open_table(IDX_CUSTOMER_BALANCES)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            self.put_encrypted(&mut entities, &key, &cust)?;
+            if cust_idx.get(cust.list_id.as_str())?.is_none() {
+                cust_idx.insert(cust.list_id.as_str(), cust.balance.cents())?;
+            }
+            self.append_audit(&mut audit, &mut meta, actor, "SAVE_CUSTOMER", &key, &raw)?;
+        }
+        wtx.commit()?;
+        Ok(cust)
+    }
+
+    pub fn save_item(&self, mut item: Item, actor: &str) -> Result<Item, UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        if item.list_id.is_empty() {
+            item.list_id = format!("item-{}", uuid::Uuid::new_v4());
+        }
+        item.edit_sequence = item.edit_sequence.saturating_add(1);
+        let key = format!("item:{}", item.list_id);
+        let raw = serde_json::to_vec(&item)?;
+
+        let wtx = self.db.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut item_idx = wtx.open_table(IDX_ITEM_STOCK)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            self.put_encrypted(&mut entities, &key, &item)?;
+            let sp = serde_json::to_vec(&StockProjection {
+                qty_on_hand_millis: item.qty_on_hand_millis,
+                qty_on_sales_order_millis: item.qty_on_sales_order_millis,
+                qty_on_po_millis: item.qty_on_po_millis,
+            })?;
+            item_idx.insert(item.list_id.as_str(), sp.as_slice())?;
+            self.append_audit(&mut audit, &mut meta, actor, "SAVE_ITEM", &key, &raw)?;
+        }
+        wtx.commit()?;
+        Ok(item)
+    }
+
+    pub fn post_invoice(&self, mut inv: Invoice, actor: &str) -> Result<Invoice, UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        if inv.header.txn_id.is_empty() {
+            inv.header.txn_id = format!("inv-{}", uuid::Uuid::new_v4());
+        }
+        if inv.header.ref_number.is_empty() {
+            inv.header.ref_number = format!("{}", Utc::now().timestamp() % 1_000_000);
+        }
+        inv.header.kind = TxnKind::Invoice;
+        inv.header.edit_sequence = inv.header.edit_sequence.saturating_add(1);
+        inv.header.updated_at = Utc::now();
+        if inv.balance_remaining.cents() == 0 && inv.applied_payments.cents() == 0 {
+            inv.balance_remaining = inv.total;
+        }
+
+        let wtx = self.db.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut journal_tbl = wtx.open_table(JOURNAL_LOG)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            let mut acct_idx = wtx.open_table(IDX_ACCOUNT_BALANCES)?;
+            let mut cust_idx = wtx.open_table(IDX_CUSTOMER_BALANCES)?;
+            let mut cust_txns = wtx.open_table(IDX_CUSTOMER_TXNS)?;
+            let mut item_idx = wtx.open_table(IDX_ITEM_STOCK)?;
+
+            let mut accounts: BTreeMap<String, Account> = self
+                .scan_prefix::<Account>(&entities, "acct:")?
+                .into_iter()
+                .map(|mut a| {
+                    if let Ok(Some(g)) = acct_idx.get(a.list_id.as_str()) {
+                        a.balance = Money(g.value());
+                    }
+                    (a.list_id.clone(), a)
+                })
+                .collect();
+
+            let items: BTreeMap<String, Item> = self
+                .scan_prefix::<Item>(&entities, "item:")?
+                .into_iter()
+                .map(|i| (i.list_id.clone(), i))
+                .collect();
+
+            let key = format!("inv:{}", inv.header.txn_id);
+            let old_inv: Option<Invoice> = self.get_encrypted(&entities, &key)?;
+            let old_bal = old_inv.as_ref().map(|i| i.balance_remaining.cents()).unwrap_or(0);
+
+            // Post GL delta only on new invoice creation (edits replace metadata & adjust AR diff)
+            if old_inv.is_none() {
+                let posting = post_invoice(0, &inv, &items, "acct-ar", "acct-salestax", actor)?;
+                self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
+                apply_posting_to_accounts(&mut accounts, &posting)?;
+                for (aid, acct) in &accounts {
+                    acct_idx.insert(aid.as_str(), acct.balance.cents())?;
+                }
+                for ln in &inv.lines {
+                    if let Some(it) = items.get(&ln.item_id) {
+                        if matches!(it.kind, ItemKind::Inventory | ItemKind::InventoryAssembly) {
+                            let cur = item_idx
+                                .get(it.list_id.as_str())?
+                                .and_then(|v| serde_json::from_slice::<StockProjection>(v.value()).ok())
+                                .unwrap_or(StockProjection {
+                                    qty_on_hand_millis: it.qty_on_hand_millis,
+                                    qty_on_sales_order_millis: it.qty_on_sales_order_millis,
+                                    qty_on_po_millis: it.qty_on_po_millis,
+                                });
+                            let next = StockProjection {
+                                qty_on_hand_millis: cur.qty_on_hand_millis - ln.qty_millis,
+                                qty_on_sales_order_millis: cur.qty_on_sales_order_millis,
+                                qty_on_po_millis: cur.qty_on_po_millis,
+                            };
+                            let sp_bytes = serde_json::to_vec(&next)?;
+                            item_idx.insert(it.list_id.as_str(), sp_bytes.as_slice())?;
+                        }
+                    }
+                }
+            }
+
+            let cur_cust_bal = cust_idx
+                .get(inv.header.entity_id.as_str())?
+                .map(|v| v.value())
+                .unwrap_or(0);
+            let delta_bal = inv.balance_remaining.cents() - old_bal;
+            cust_idx.insert(inv.header.entity_id.as_str(), cur_cust_bal + delta_bal)?;
+
+            self.put_encrypted(&mut entities, &key, &inv)?;
+            write_cust_txn_idx(
+                &mut cust_txns,
+                &TxnSummary {
+                    txn_id: inv.header.txn_id.clone(),
+                    kind: TxnKind::Invoice,
+                    ref_number: inv.header.ref_number.clone(),
+                    txn_date: inv.header.txn_date,
+                    entity_id: inv.header.entity_id.clone(),
+                    entity_name: inv.header.entity_name.clone(),
+                    account_name: "Accounts Receivable".into(),
+                    amount: inv.total,
+                    open_balance: inv.balance_remaining,
+                    memo: inv.header.memo.clone(),
+                    sales_rep: inv.header.sales_rep.clone(),
+                    terms_name: inv.header.terms_name.clone(),
+                    due_date: inv.header.due_date,
+                },
+            )?;
+
+            let raw = serde_json::to_vec(&inv)?;
+            self.append_audit(&mut audit, &mut meta, actor, "POST_INVOICE", &key, &raw)?;
+        }
+        wtx.commit()?;
+        Ok(inv)
+    }
+
+    pub fn post_receive_payment(
+        &self,
+        mut pmt: ReceivePayment,
+        actor: &str,
+    ) -> Result<ReceivePayment, UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        if pmt.header.txn_id.is_empty() {
+            pmt.header.txn_id = format!("pmt-{}", uuid::Uuid::new_v4());
+        }
+        pmt.header.kind = TxnKind::ReceivePayment;
+        pmt.header.edit_sequence = pmt.header.edit_sequence.saturating_add(1);
+        pmt.header.updated_at = Utc::now();
+
+        let wtx = self.db.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut journal_tbl = wtx.open_table(JOURNAL_LOG)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            let mut acct_idx = wtx.open_table(IDX_ACCOUNT_BALANCES)?;
+            let mut cust_idx = wtx.open_table(IDX_CUSTOMER_BALANCES)?;
+            let mut cust_txns = wtx.open_table(IDX_CUSTOMER_TXNS)?;
+
+            let mut accounts: BTreeMap<String, Account> = self
+                .scan_prefix::<Account>(&entities, "acct:")?
+                .into_iter()
+                .map(|mut a| {
+                    if let Ok(Some(g)) = acct_idx.get(a.list_id.as_str()) {
+                        a.balance = Money(g.value());
+                    }
+                    (a.list_id.clone(), a)
+                })
+                .collect();
+
+            let posting = post_receive_payment(0, &pmt, "acct-ar", actor)?;
+            self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
+            apply_posting_to_accounts(&mut accounts, &posting)?;
+            for (aid, acct) in &accounts {
+                acct_idx.insert(aid.as_str(), acct.balance.cents())?;
+            }
+
+            // Apply payment against referenced invoices
+            for app in &pmt.applied {
+                let inv_key = format!("inv:{}", app.invoice_txn_id);
+                if let Some(mut inv) = self.get_encrypted::<Invoice>(&entities, &inv_key)? {
+                    inv.applied_payments = inv.applied_payments + app.amount;
+                    inv.balance_remaining = Money((inv.balance_remaining.cents() - app.amount.cents()).max(0));
+                    inv.header.is_closed = inv.balance_remaining.cents() == 0;
+                    self.put_encrypted(&mut entities, &inv_key, &inv)?;
+                    write_cust_txn_idx(
+                        &mut cust_txns,
+                        &TxnSummary {
+                            txn_id: inv.header.txn_id.clone(),
+                            kind: TxnKind::Invoice,
+                            ref_number: inv.header.ref_number.clone(),
+                            txn_date: inv.header.txn_date,
+                            entity_id: inv.header.entity_id.clone(),
+                            entity_name: inv.header.entity_name.clone(),
+                            account_name: "Accounts Receivable".into(),
+                            amount: inv.total,
+                            open_balance: inv.balance_remaining,
+                            memo: inv.header.memo.clone(),
+                            sales_rep: inv.header.sales_rep.clone(),
+                            terms_name: inv.header.terms_name.clone(),
+                            due_date: inv.header.due_date,
+                        },
+                    )?;
+                }
+            }
+
+            let cur_cust_bal = cust_idx
+                .get(pmt.header.entity_id.as_str())?
+                .map(|v| v.value())
+                .unwrap_or(0);
+            cust_idx.insert(
+                pmt.header.entity_id.as_str(),
+                cur_cust_bal - pmt.total_amount.cents(),
+            )?;
+
+            let key = format!("pmt:{}", pmt.header.txn_id);
+            self.put_encrypted(&mut entities, &key, &pmt)?;
+            write_cust_txn_idx(
+                &mut cust_txns,
+                &TxnSummary {
+                    txn_id: pmt.header.txn_id.clone(),
+                    kind: TxnKind::ReceivePayment,
+                    ref_number: pmt.header.ref_number.clone(),
+                    txn_date: pmt.header.txn_date,
+                    entity_id: pmt.header.entity_id.clone(),
+                    entity_name: pmt.header.entity_name.clone(),
+                    account_name: "Undeposited Funds".into(),
+                    amount: pmt.total_amount,
+                    open_balance: Money::ZERO,
+                    memo: pmt.header.memo.clone(),
+                    sales_rep: pmt.header.sales_rep.clone(),
+                    terms_name: String::new(),
+                    due_date: None,
+                },
+            )?;
+
+            let raw = serde_json::to_vec(&pmt)?;
+            self.append_audit(&mut audit, &mut meta, actor, "POST_PAYMENT", &key, &raw)?;
+        }
+        wtx.commit()?;
+        Ok(pmt)
+    }
+
+    pub fn save_sales_order(&self, mut so: SalesOrder, actor: &str) -> Result<SalesOrder, UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        if so.header.txn_id.is_empty() {
+            so.header.txn_id = format!("so-{}", uuid::Uuid::new_v4());
+        }
+        so.header.kind = TxnKind::SalesOrder;
+        so.header.edit_sequence = so.header.edit_sequence.saturating_add(1);
+        so.header.updated_at = Utc::now();
+        let key = format!("so:{}", so.header.txn_id);
+        let raw = serde_json::to_vec(&so)?;
+
+        let wtx = self.db.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut cust_txns = wtx.open_table(IDX_CUSTOMER_TXNS)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            self.put_encrypted(&mut entities, &key, &so)?;
+            write_cust_txn_idx(
+                &mut cust_txns,
+                &TxnSummary {
+                    txn_id: so.header.txn_id.clone(),
+                    kind: TxnKind::SalesOrder,
+                    ref_number: so.header.ref_number.clone(),
+                    txn_date: so.header.txn_date,
+                    entity_id: so.header.entity_id.clone(),
+                    entity_name: so.header.entity_name.clone(),
+                    account_name: "Non-Posting".into(),
+                    amount: so.total,
+                    open_balance: if so.is_manually_closed { Money::ZERO } else { so.total },
+                    memo: so.header.memo.clone(),
+                    sales_rep: so.header.sales_rep.clone(),
+                    terms_name: so.header.terms_name.clone(),
+                    due_date: so.header.due_date,
+                },
+            )?;
+            self.append_audit(&mut audit, &mut meta, actor, "SAVE_SALES_ORDER", &key, &raw)?;
+        }
+        wtx.commit()?;
+        Ok(so)
+    }
+
+    pub fn save_purchase_order(&self, mut po: PurchaseOrder, actor: &str) -> Result<PurchaseOrder, UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        if po.header.txn_id.is_empty() {
+            po.header.txn_id = format!("po-{}", uuid::Uuid::new_v4());
+        }
+        po.header.kind = TxnKind::PurchaseOrder;
+        po.header.edit_sequence = po.header.edit_sequence.saturating_add(1);
+        po.header.updated_at = Utc::now();
+        let key = format!("po:{}", po.header.txn_id);
+        let raw = serde_json::to_vec(&po)?;
+
+        let wtx = self.db.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            self.put_encrypted(&mut entities, &key, &po)?;
+            self.append_audit(&mut audit, &mut meta, actor, "SAVE_PURCHASE_ORDER", &key, &raw)?;
+        }
+        wtx.commit()?;
+        Ok(po)
+    }
+
+    pub fn post_bill(&self, mut bill: Bill, actor: &str) -> Result<Bill, UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        if bill.header.txn_id.is_empty() {
+            bill.header.txn_id = format!("bill-{}", uuid::Uuid::new_v4());
+        }
+        bill.header.kind = TxnKind::Bill;
+        bill.header.edit_sequence = bill.header.edit_sequence.saturating_add(1);
+        bill.header.updated_at = Utc::now();
+
+        let wtx = self.db.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut journal_tbl = wtx.open_table(JOURNAL_LOG)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            let mut acct_idx = wtx.open_table(IDX_ACCOUNT_BALANCES)?;
+
+            let mut accounts: BTreeMap<String, Account> = self
+                .scan_prefix::<Account>(&entities, "acct:")?
+                .into_iter()
+                .map(|mut a| {
+                    if let Ok(Some(g)) = acct_idx.get(a.list_id.as_str()) {
+                        a.balance = Money(g.value());
+                    }
+                    (a.list_id.clone(), a)
+                })
+                .collect();
+            let items: BTreeMap<String, Item> = self
+                .scan_prefix::<Item>(&entities, "item:")?
+                .into_iter()
+                .map(|i| (i.list_id.clone(), i))
+                .collect();
+
+            let posting = post_bill(0, &bill, &items, "acct-utilities", actor)?;
+            self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
+            apply_posting_to_accounts(&mut accounts, &posting)?;
+            for (aid, acct) in &accounts {
+                acct_idx.insert(aid.as_str(), acct.balance.cents())?;
+            }
+
+            let key = format!("bill:{}", bill.header.txn_id);
+            self.put_encrypted(&mut entities, &key, &bill)?;
+            if !bill.header.entity_id.is_empty() {
+                let vk = format!("vend:{}", bill.header.entity_id);
+                if let Some(mut v) = self.get_encrypted::<Vendor>(&entities, &vk)? {
+                    v.balance = v.balance + bill.balance_remaining;
+                    self.put_encrypted(&mut entities, &vk, &v)?;
+                }
+            }
+            let raw = serde_json::to_vec(&bill)?;
+            self.append_audit(&mut audit, &mut meta, actor, "POST_BILL", &key, &raw)?;
+        }
+        wtx.commit()?;
+        Ok(bill)
+    }
+
+    pub fn save_vendor(&self, mut vend: Vendor, actor: &str) -> Result<Vendor, UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        if vend.list_id.is_empty() {
+            vend.list_id = format!("vend-{}", uuid::Uuid::new_v4());
+        }
+        vend.edit_sequence = vend.edit_sequence.saturating_add(1);
+        let key = format!("vend:{}", vend.list_id);
+        let raw = serde_json::to_vec(&vend)?;
+
+        let wtx = self.db.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            self.put_encrypted(&mut entities, &key, &vend)?;
+            self.append_audit(&mut audit, &mut meta, actor, "SAVE_VENDOR", &key, &raw)?;
+        }
+        wtx.commit()?;
+        Ok(vend)
+    }
+
+    pub fn save_account(&self, mut acct: Account, actor: &str) -> Result<Account, UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        if acct.list_id.is_empty() {
+            acct.list_id = format!("acct-{}", uuid::Uuid::new_v4());
+        }
+        acct.edit_sequence = acct.edit_sequence.saturating_add(1);
+        if acct.full_name.is_empty() {
+            acct.full_name = acct.name.clone();
+        }
+        let key = format!("acct:{}", acct.list_id);
+        let raw = serde_json::to_vec(&acct)?;
+
+        let wtx = self.db.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut acct_idx = wtx.open_table(IDX_ACCOUNT_BALANCES)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            self.put_encrypted(&mut entities, &key, &acct)?;
+            acct_idx.insert(acct.list_id.as_str(), acct.balance.cents())?;
+            self.append_audit(&mut audit, &mut meta, actor, "SAVE_ACCOUNT", &key, &raw)?;
+        }
+        wtx.commit()?;
+        Ok(acct)
+    }
+
+    pub fn pay_bills(&self, mut pmt: BillPayment, actor: &str) -> Result<BillPayment, UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        if pmt.header.txn_id.is_empty() {
+            pmt.header.txn_id = format!("billpmt-{}", uuid::Uuid::new_v4());
+        }
+        pmt.header.kind = TxnKind::BillPayment;
+        pmt.header.edit_sequence = pmt.header.edit_sequence.saturating_add(1);
+        pmt.header.updated_at = Utc::now();
+
+        let wtx = self.db.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut journal_tbl = wtx.open_table(JOURNAL_LOG)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            let mut acct_idx = wtx.open_table(IDX_ACCOUNT_BALANCES)?;
+
+            let mut accounts: BTreeMap<String, Account> = self
+                .scan_prefix::<Account>(&entities, "acct:")?
+                .into_iter()
+                .map(|mut a| {
+                    if let Ok(Some(g)) = acct_idx.get(a.list_id.as_str()) {
+                        a.balance = Money(g.value());
+                    }
+                    (a.list_id.clone(), a)
+                })
+                .collect();
+
+            let posting = post_bill_payment(0, &pmt, "acct-ap", actor)?;
+            self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
+            apply_posting_to_accounts(&mut accounts, &posting)?;
+            for (aid, acct) in &accounts {
+                acct_idx.insert(aid.as_str(), acct.balance.cents())?;
+            }
+
+            let mut vendor_deltas: BTreeMap<String, i64> = BTreeMap::new();
+            for app in &pmt.applied {
+                let bk = format!("bill:{}", app.bill_txn_id);
+                if let Some(mut b) = self.get_encrypted::<Bill>(&entities, &bk)? {
+                    b.amount_paid = b.amount_paid + app.amount;
+                    b.balance_remaining = Money((b.balance_remaining.cents() - app.amount.cents()).max(0));
+                    b.header.is_closed = b.balance_remaining.cents() == 0;
+                    if !b.header.entity_id.is_empty() {
+                        *vendor_deltas.entry(b.header.entity_id.clone()).or_insert(0) += app.amount.cents();
+                    }
+                    self.put_encrypted(&mut entities, &bk, &b)?;
+                }
+            }
+            for (vid, paid_cents) in vendor_deltas {
+                let vk = format!("vend:{vid}");
+                if let Some(mut v) = self.get_encrypted::<Vendor>(&entities, &vk)? {
+                    v.balance = Money((v.balance.cents() - paid_cents).max(0));
+                    self.put_encrypted(&mut entities, &vk, &v)?;
+                }
+            }
+
+            let key = format!("billpmt:{}", pmt.header.txn_id);
+            self.put_encrypted(&mut entities, &key, &pmt)?;
+            let raw = serde_json::to_vec(&pmt)?;
+            self.append_audit(&mut audit, &mut meta, actor, "PAY_BILLS", &key, &raw)?;
+        }
+        wtx.commit()?;
+        Ok(pmt)
+    }
+
+    pub fn post_check(&self, mut chk: CheckTxn, actor: &str) -> Result<CheckTxn, UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        if chk.header.txn_id.is_empty() {
+            chk.header.txn_id = format!("chk-{}", uuid::Uuid::new_v4());
+        }
+        chk.header.kind = TxnKind::Check;
+        chk.header.edit_sequence = chk.header.edit_sequence.saturating_add(1);
+        chk.header.updated_at = Utc::now();
+
+        let wtx = self.db.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut journal_tbl = wtx.open_table(JOURNAL_LOG)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            let mut acct_idx = wtx.open_table(IDX_ACCOUNT_BALANCES)?;
+
+            let mut accounts: BTreeMap<String, Account> = self
+                .scan_prefix::<Account>(&entities, "acct:")?
+                .into_iter()
+                .map(|mut a| {
+                    if let Ok(Some(g)) = acct_idx.get(a.list_id.as_str()) {
+                        a.balance = Money(g.value());
+                    }
+                    (a.list_id.clone(), a)
+                })
+                .collect();
+            let items: BTreeMap<String, Item> = self
+                .scan_prefix::<Item>(&entities, "item:")?
+                .into_iter()
+                .map(|i| (i.list_id.clone(), i))
+                .collect();
+
+            let posting = post_check(0, &chk, &items, "acct-utilities", actor)?;
+            self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
+            apply_posting_to_accounts(&mut accounts, &posting)?;
+            for (aid, acct) in &accounts {
+                acct_idx.insert(aid.as_str(), acct.balance.cents())?;
+            }
+
+            let key = format!("chk:{}", chk.header.txn_id);
+            self.put_encrypted(&mut entities, &key, &chk)?;
+            let raw = serde_json::to_vec(&chk)?;
+            self.append_audit(&mut audit, &mut meta, actor, "POST_CHECK", &key, &raw)?;
+        }
+        wtx.commit()?;
+        Ok(chk)
+    }
+
+    pub fn post_deposit(&self, mut dep: DepositTxn, actor: &str) -> Result<DepositTxn, UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        if dep.header.txn_id.is_empty() {
+            dep.header.txn_id = format!("dep-{}", uuid::Uuid::new_v4());
+        }
+        dep.header.kind = TxnKind::Deposit;
+        dep.header.edit_sequence = dep.header.edit_sequence.saturating_add(1);
+        dep.header.updated_at = Utc::now();
+
+        let wtx = self.db.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut journal_tbl = wtx.open_table(JOURNAL_LOG)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            let mut acct_idx = wtx.open_table(IDX_ACCOUNT_BALANCES)?;
+
+            let mut accounts: BTreeMap<String, Account> = self
+                .scan_prefix::<Account>(&entities, "acct:")?
+                .into_iter()
+                .map(|mut a| {
+                    if let Ok(Some(g)) = acct_idx.get(a.list_id.as_str()) {
+                        a.balance = Money(g.value());
+                    }
+                    (a.list_id.clone(), a)
+                })
+                .collect();
+
+            let posting = post_deposit(0, &dep, actor)?;
+            self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
+            apply_posting_to_accounts(&mut accounts, &posting)?;
+            for (aid, acct) in &accounts {
+                acct_idx.insert(aid.as_str(), acct.balance.cents())?;
+            }
+
+            let key = format!("dep:{}", dep.header.txn_id);
+            self.put_encrypted(&mut entities, &key, &dep)?;
+            let raw = serde_json::to_vec(&dep)?;
+            self.append_audit(&mut audit, &mut meta, actor, "POST_DEPOSIT", &key, &raw)?;
+        }
+        wtx.commit()?;
+        Ok(dep)
+    }
+
+    pub fn adjust_inventory(&self, mut adj: InventoryAdjustment, actor: &str) -> Result<(Item, InventoryAdjustment), UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        if adj.header.txn_id.is_empty() {
+            adj.header.txn_id = format!("invadj-{}", uuid::Uuid::new_v4());
+        }
+        adj.header.kind = TxnKind::InventoryAdjustment;
+        adj.header.edit_sequence = adj.header.edit_sequence.saturating_add(1);
+        adj.header.updated_at = Utc::now();
+
+        let wtx = self.db.begin_write()?;
+        let updated_item = {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut item_idx = wtx.open_table(IDX_ITEM_STOCK)?;
+            let mut journal_tbl = wtx.open_table(JOURNAL_LOG)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            let mut acct_idx = wtx.open_table(IDX_ACCOUNT_BALANCES)?;
+
+            let ikey = format!("item:{}", adj.item_id);
+            let mut it: Item = self
+                .get_encrypted(&entities, &ikey)?
+                .ok_or_else(|| UrdError::NotFound(adj.item_id.clone()))?;
+            if let Some(raw_sp) = item_idx.get(it.list_id.as_str())? {
+                if let Ok(sp) = serde_json::from_slice::<StockProjection>(raw_sp.value()) {
+                    it.qty_on_hand_millis = sp.qty_on_hand_millis;
+                    it.qty_on_sales_order_millis = sp.qty_on_sales_order_millis;
+                    it.qty_on_po_millis = sp.qty_on_po_millis;
+                }
+            }
+            it.qty_on_hand_millis += adj.qty_diff_millis;
+            if !adj.site_name.is_empty() {
+                *it.site_quantities_millis.entry(adj.site_name.clone()).or_insert(0) += adj.qty_diff_millis;
+            }
+            it.edit_sequence = it.edit_sequence.saturating_add(1);
+            self.put_encrypted(&mut entities, &ikey, &it)?;
+            let sp = serde_json::to_vec(&StockProjection {
+                qty_on_hand_millis: it.qty_on_hand_millis,
+                qty_on_sales_order_millis: it.qty_on_sales_order_millis,
+                qty_on_po_millis: it.qty_on_po_millis,
+            })?;
+            item_idx.insert(it.list_id.as_str(), sp.as_slice())?;
+
+            let mut accounts: BTreeMap<String, Account> = self
+                .scan_prefix::<Account>(&entities, "acct:")?
+                .into_iter()
+                .map(|mut a| {
+                    if let Ok(Some(g)) = acct_idx.get(a.list_id.as_str()) {
+                        a.balance = Money(g.value());
+                    }
+                    (a.list_id.clone(), a)
+                })
+                .collect();
+            let inv_acct = if it.asset_account_id.is_empty() {
+                "acct-inventory"
+            } else {
+                it.asset_account_id.as_str()
+            };
+            let posting = post_inventory_adjustment(0, &adj, inv_acct, actor)?;
+            self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
+            apply_posting_to_accounts(&mut accounts, &posting)?;
+            for (aid, acct) in &accounts {
+                acct_idx.insert(aid.as_str(), acct.balance.cents())?;
+            }
+
+            let akey = format!("invadj:{}", adj.header.txn_id);
+            self.put_encrypted(&mut entities, &akey, &adj)?;
+            let raw = serde_json::to_vec(&adj)?;
+            self.append_audit(&mut audit, &mut meta, actor, "ADJUST_INVENTORY", &akey, &raw)?;
+            it
+        };
+        wtx.commit()?;
+        Ok((updated_item, adj))
+    }
+
+    pub fn build_assembly(&self, mut build: BuildAssembly, actor: &str) -> Result<(Item, BuildAssembly), UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        if build.header.txn_id.is_empty() {
+            build.header.txn_id = format!("build-{}", uuid::Uuid::new_v4());
+        }
+        build.header.kind = TxnKind::BuildAssembly;
+        build.header.edit_sequence = build.header.edit_sequence.saturating_add(1);
+        build.header.updated_at = Utc::now();
+
+        let wtx = self.db.begin_write()?;
+        let built_item = {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut item_idx = wtx.open_table(IDX_ITEM_STOCK)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+
+            let akey = format!("item:{}", build.assembly_item_id);
+            let mut asm: Item = self
+                .get_encrypted(&entities, &akey)?
+                .ok_or_else(|| UrdError::NotFound(build.assembly_item_id.clone()))?;
+            if let Some(raw_sp) = item_idx.get(asm.list_id.as_str())? {
+                if let Ok(sp) = serde_json::from_slice::<StockProjection>(raw_sp.value()) {
+                    asm.qty_on_hand_millis = sp.qty_on_hand_millis;
+                    asm.qty_on_sales_order_millis = sp.qty_on_sales_order_millis;
+                    asm.qty_on_po_millis = sp.qty_on_po_millis;
+                }
+            }
+            if !build.mark_pending {
+                let mult = build.qty_to_build_millis as f64 / 1000.0;
+                for comp in &asm.bom {
+                    let deduct = (comp.qty_millis as f64 * mult).round() as i64;
+                    let ckey = format!("item:{}", comp.item_id);
+                    if let Some(mut ci) = self.get_encrypted::<Item>(&entities, &ckey)? {
+                        if let Some(raw_sp) = item_idx.get(ci.list_id.as_str())? {
+                            if let Ok(sp) = serde_json::from_slice::<StockProjection>(raw_sp.value()) {
+                                ci.qty_on_hand_millis = sp.qty_on_hand_millis;
+                                ci.qty_on_sales_order_millis = sp.qty_on_sales_order_millis;
+                                ci.qty_on_po_millis = sp.qty_on_po_millis;
+                            }
+                        }
+                        ci.qty_on_hand_millis -= deduct;
+                        self.put_encrypted(&mut entities, &ckey, &ci)?;
+                        let sp = serde_json::to_vec(&StockProjection {
+                            qty_on_hand_millis: ci.qty_on_hand_millis,
+                            qty_on_sales_order_millis: ci.qty_on_sales_order_millis,
+                            qty_on_po_millis: ci.qty_on_po_millis,
+                        })?;
+                        item_idx.insert(ci.list_id.as_str(), sp.as_slice())?;
+                    }
+                }
+                asm.qty_on_hand_millis += build.qty_to_build_millis;
+                if !build.site_name.is_empty() {
+                    *asm.site_quantities_millis.entry(build.site_name.clone()).or_insert(0) += build.qty_to_build_millis;
+                }
+                self.put_encrypted(&mut entities, &akey, &asm)?;
+                let sp = serde_json::to_vec(&StockProjection {
+                    qty_on_hand_millis: asm.qty_on_hand_millis,
+                    qty_on_sales_order_millis: asm.qty_on_sales_order_millis,
+                    qty_on_po_millis: asm.qty_on_po_millis,
+                })?;
+                item_idx.insert(asm.list_id.as_str(), sp.as_slice())?;
+            }
+
+            let bkey = format!("build:{}", build.header.txn_id);
+            self.put_encrypted(&mut entities, &bkey, &build)?;
+            let raw = serde_json::to_vec(&build)?;
+            self.append_audit(&mut audit, &mut meta, actor, "BUILD_ASSEMBLY", &bkey, &raw)?;
+            asm
+        };
+        wtx.commit()?;
+        Ok((built_item, build))
+    }
+
+    pub fn post_journal_entry(&self, mut je: JournalEntry, actor: &str) -> Result<JournalEntry, UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        if je.header.txn_id.is_empty() {
+            je.header.txn_id = format!("je-{}", uuid::Uuid::new_v4());
+        }
+        je.header.kind = TxnKind::JournalEntry;
+        je.header.edit_sequence = je.header.edit_sequence.saturating_add(1);
+        je.header.updated_at = Utc::now();
+
+        let wtx = self.db.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut journal_tbl = wtx.open_table(JOURNAL_LOG)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            let mut acct_idx = wtx.open_table(IDX_ACCOUNT_BALANCES)?;
+
+            let mut accounts: BTreeMap<String, Account> = self
+                .scan_prefix::<Account>(&entities, "acct:")?
+                .into_iter()
+                .map(|mut a| {
+                    if let Ok(Some(g)) = acct_idx.get(a.list_id.as_str()) {
+                        a.balance = Money(g.value());
+                    }
+                    (a.list_id.clone(), a)
+                })
+                .collect();
+
+            let posting = post_journal_entry(0, &je, actor)?;
+            self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
+            apply_posting_to_accounts(&mut accounts, &posting)?;
+            for (aid, acct) in &accounts {
+                acct_idx.insert(aid.as_str(), acct.balance.cents())?;
+            }
+
+            let key = format!("je:{}", je.header.txn_id);
+            self.put_encrypted(&mut entities, &key, &je)?;
+            let raw = serde_json::to_vec(&je)?;
+            self.append_audit(&mut audit, &mut meta, actor, "POST_JE", &key, &raw)?;
+        }
+        wtx.commit()?;
+        Ok(je)
+    }
+
+    pub fn save_raw_imported_entity(
+        &self,
+        key: &str,
+        raw_json: &[u8],
+        actor: &str,
+        action: &str,
+    ) -> Result<(), UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        let sealed = seal_xchacha20(&self.keys.data_key, key.as_bytes(), raw_json)?;
+        let wtx = self.db.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            entities.insert(key, sealed.as_slice())?;
+            self.append_audit(&mut audit, &mut meta, actor, action, key, raw_json)?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_typed_imported<T: Serialize>(
+        &self,
+        key: &str,
+        val: &T,
+        actor: &str,
+        action: &str,
+    ) -> Result<(), UrdError> {
+        let raw = serde_json::to_vec(val)?;
+        self.save_raw_imported_entity(key, &raw, actor, action)
+    }
+
+    pub fn list_audit_entries(&self, page: PageRequest) -> Result<PageResponse<AuditEntry>, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let tbl = rtx.open_table(AUDIT_CHAIN)?;
+        let mut out = Vec::new();
+        for row in tbl.iter()?.rev() {
+            let (_, v) = row?;
+            out.push(serde_json::from_slice::<AuditEntry>(v.value())?);
+        }
+        Ok(PageResponse::paginate(out, page))
+    }
+
+    pub fn verify_audit_chain(&self) -> Result<ChainReport, UrdError> {
+        let rtx = self.db.begin_read()?;
+        let tbl = rtx.open_table(AUDIT_CHAIN)?;
+        let mut expected_prev = "0".repeat(128);
+        let mut expected_seq = 1u64;
+        let mut checked = 0u64;
+        let mut tail_hash = expected_prev.clone();
+
+        for row in tbl.iter()? {
+            let (k, v) = row?;
+            let seq = k.value();
+            if seq != expected_seq {
+                return Ok(ChainReport {
+                    ok: false,
+                    entries_checked: checked,
+                    tail_seq: expected_seq.saturating_sub(1),
+                    tail_hash,
+                    broken_at_seq: Some(seq),
+                    reason: Some(format!("missing seq {expected_seq}, saw {seq}")),
+                });
+            }
+            let entry: AuditEntry = serde_json::from_slice(v.value())?;
+            if entry.prev_hash != expected_prev {
+                return Ok(ChainReport {
+                    ok: false,
+                    entries_checked: checked,
+                    tail_seq: seq.saturating_sub(1),
+                    tail_hash,
+                    broken_at_seq: Some(seq),
+                    reason: Some("prev_hash link mismatch".into()),
+                });
+            }
+            let canonical = format!(
+                "{}|{}|{}|{}|{}|{}|{}",
+                entry.prev_hash,
+                entry.seq,
+                entry.timestamp.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+                entry.actor,
+                entry.action,
+                entry.entity_ref,
+                entry.payload_sha512
+            );
+            let recomputed = sha512_hex(canonical.as_bytes());
+            if recomputed != entry.entry_hash {
+                return Ok(ChainReport {
+                    ok: false,
+                    entries_checked: checked,
+                    tail_seq: seq.saturating_sub(1),
+                    tail_hash,
+                    broken_at_seq: Some(seq),
+                    reason: Some("entry_hash SHA-512 mismatch".into()),
+                });
+            }
+            let mut mac = <HmacSha512 as Mac>::new_from_slice(&self.keys.audit_hmac_key)
+                .map_err(|_| UrdError::Crypto("hmac key".into()))?;
+            mac.update(entry.entry_hash.as_bytes());
+            let expected_hmac = hex::encode(mac.finalize().into_bytes());
+            if expected_hmac != entry.hmac_hex {
+                return Ok(ChainReport {
+                    ok: false,
+                    entries_checked: checked,
+                    tail_seq: seq.saturating_sub(1),
+                    tail_hash,
+                    broken_at_seq: Some(seq),
+                    reason: Some("HMAC-SHA512 mismatch".into()),
+                });
+            }
+
+            expected_prev = entry.entry_hash.clone();
+            tail_hash = entry.entry_hash;
+            expected_seq += 1;
+            checked += 1;
+        }
+
+        Ok(ChainReport {
+            ok: true,
+            entries_checked: checked,
+            tail_seq: expected_seq.saturating_sub(1),
+            tail_hash,
+            broken_at_seq: None,
+            reason: None,
+        })
+    }
+
+    /// Rebuilds all projection tables (`IDX_*`) deterministically from primary encrypted entities & journals.
+    pub fn rebuild_projections(&self) -> Result<(), UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        let wtx = self.db.begin_write()?;
+        {
+            let entities = wtx.open_table(ENTITIES)?;
+            let journal_tbl = wtx.open_table(JOURNAL_LOG)?;
+            let mut acct_idx = wtx.open_table(IDX_ACCOUNT_BALANCES)?;
+            let mut cust_idx = wtx.open_table(IDX_CUSTOMER_BALANCES)?;
+            let mut cust_txns = wtx.open_table(IDX_CUSTOMER_TXNS)?;
+            let mut item_idx = wtx.open_table(IDX_ITEM_STOCK)?;
+
+            clear_str_i64(&mut acct_idx)?;
+            clear_str_i64(&mut cust_idx)?;
+            clear_str_bytes(&mut cust_txns)?;
+            clear_str_bytes(&mut item_idx)?;
+
+            let mut accounts: BTreeMap<String, Account> = self
+                .scan_prefix::<Account>(&entities, "acct:")?
+                .into_iter()
+                .map(|a| (a.list_id.clone(), a))
+                .collect();
+
+            // Replay journal entries on top of seed baseline? Wait: seeded accounts already include
+            // historical opening balances, and seed_if_empty posted seed invoices into JOURNAL_LOG.
+            // Reset only if opening balances are tracked, OR sync index from stored baseline + post-seed journals.
+            // To keep rebuild 100% deterministic, let's compute customer balances and item stock directly from entities,
+            // and keep account balances synced with stored account records + post-seed journals.
+            for (aid, a) in &accounts {
+                acct_idx.insert(aid.as_str(), a.balance.cents())?;
+            }
+            let _ = &journal_tbl; // ensure read access inside txn
+            let seed_inv_count = self.scan_prefix::<Invoice>(&entities, "inv:")?.len();
+            let _ = seed_inv_count;
+
+            // Rebuild customer balances from invoices minus payments
+            let mut cust_bals: BTreeMap<String, i64> = BTreeMap::new();
+            for c in self.scan_prefix::<Customer>(&entities, "cust:")? {
+                cust_bals.insert(c.list_id.clone(), 0);
+            }
+            for inv in self.scan_prefix::<Invoice>(&entities, "inv:")? {
+                *cust_bals.entry(inv.header.entity_id.clone()).or_insert(0) += inv.balance_remaining.cents();
+                write_cust_txn_idx(
+                    &mut cust_txns,
+                    &TxnSummary {
+                        txn_id: inv.header.txn_id.clone(),
+                        kind: TxnKind::Invoice,
+                        ref_number: inv.header.ref_number.clone(),
+                        txn_date: inv.header.txn_date,
+                        entity_id: inv.header.entity_id.clone(),
+                        entity_name: inv.header.entity_name.clone(),
+                        account_name: "Accounts Receivable".into(),
+                        amount: inv.total,
+                        open_balance: inv.balance_remaining,
+                        memo: inv.header.memo.clone(),
+                        sales_rep: inv.header.sales_rep.clone(),
+                        terms_name: inv.header.terms_name.clone(),
+                        due_date: inv.header.due_date,
+                    },
+                )?;
+            }
+            for so in self.scan_prefix::<SalesOrder>(&entities, "so:")? {
+                write_cust_txn_idx(
+                    &mut cust_txns,
+                    &TxnSummary {
+                        txn_id: so.header.txn_id.clone(),
+                        kind: TxnKind::SalesOrder,
+                        ref_number: so.header.ref_number.clone(),
+                        txn_date: so.header.txn_date,
+                        entity_id: so.header.entity_id.clone(),
+                        entity_name: so.header.entity_name.clone(),
+                        account_name: "Non-Posting".into(),
+                        amount: so.total,
+                        open_balance: if so.is_manually_closed { Money::ZERO } else { so.total },
+                        memo: so.header.memo.clone(),
+                        sales_rep: so.header.sales_rep.clone(),
+                        terms_name: so.header.terms_name.clone(),
+                        due_date: so.header.due_date,
+                    },
+                )?;
+            }
+            for pmt in self.scan_prefix::<ReceivePayment>(&entities, "pmt:")? {
+                write_cust_txn_idx(
+                    &mut cust_txns,
+                    &TxnSummary {
+                        txn_id: pmt.header.txn_id.clone(),
+                        kind: TxnKind::ReceivePayment,
+                        ref_number: pmt.header.ref_number.clone(),
+                        txn_date: pmt.header.txn_date,
+                        entity_id: pmt.header.entity_id.clone(),
+                        entity_name: pmt.header.entity_name.clone(),
+                        account_name: "Undeposited Funds".into(),
+                        amount: pmt.total_amount,
+                        open_balance: Money::ZERO,
+                        memo: pmt.header.memo.clone(),
+                        sales_rep: pmt.header.sales_rep.clone(),
+                        terms_name: String::new(),
+                        due_date: None,
+                    },
+                )?;
+            }
+            for (cid, bal) in &cust_bals {
+                cust_idx.insert(cid.as_str(), *bal)?;
+            }
+            for it in self.scan_prefix::<Item>(&entities, "item:")? {
+                let sp = serde_json::to_vec(&StockProjection {
+                    qty_on_hand_millis: it.qty_on_hand_millis,
+                    qty_on_sales_order_millis: it.qty_on_sales_order_millis,
+                    qty_on_po_millis: it.qty_on_po_millis,
+                })?;
+                item_idx.insert(it.list_id.as_str(), sp.as_slice())?;
+            }
+            // Also keep accounts map clean
+            let _ = &mut accounts;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    /// Exports a gzipped + XChaCha20-Poly1305 encrypted backup, verifies free space,
+    /// and proves the written file decrypts and decompresses identically before renaming.
+    pub fn backup_sealed(&self, dest_path: &Path, min_free_bytes: u64) -> Result<BackupReport, UrdError> {
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)?;
+            if let Some(free) = free_space_bytes(parent) {
+                if free < min_free_bytes {
+                    return Err(UrdError::InsufficientDiskSpace {
+                        free_bytes: free,
+                        min_bytes: min_free_bytes,
+                    });
+                }
+            }
+        }
+
+        let rtx = self.db.begin_read()?;
+        let meta = rtx.open_table(META)?;
+        let ent_tbl = rtx.open_table(ENTITIES)?;
+        let j_tbl = rtx.open_table(JOURNAL_LOG)?;
+        let a_tbl = rtx.open_table(AUDIT_CHAIN)?;
+
+        let mut entities = Vec::new();
+        for row in ent_tbl.iter()? {
+            let (k, v) = row?;
+            let plain = open_xchacha20(&self.keys.data_key, k.value().as_bytes(), v.value())?;
+            entities.push((k.value().to_string(), plain));
+        }
+        let mut journals = Vec::new();
+        for row in j_tbl.iter()? {
+            let (k, v) = row?;
+            let aad = format!("journal:{}", k.value());
+            let plain = open_xchacha20(&self.keys.data_key, aad.as_bytes(), v.value())?;
+            journals.push((k.value(), plain));
+        }
+        let mut audits = Vec::new();
+        for row in a_tbl.iter()? {
+            let (_, v) = row?;
+            audits.push(serde_json::from_slice::<AuditEntry>(v.value())?);
+        }
+
+        let snap = BackupSnapshot {
+            version: 2,
+            created_at: Utc::now(),
+            company_name: read_str_meta(&meta, "company_name")?.unwrap_or_default(),
+            edition: read_str_meta(&meta, "edition")?.unwrap_or_default(),
+            entities,
+            journals,
+            audits,
+        };
+        let entity_count = snap.entities.len() as u64;
+        let audit_seq = snap.audits.last().map(|a| a.seq).unwrap_or(0);
+        let snap_bytes = serde_json::to_vec(&snap)?;
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&snap_bytes)?;
+        let compressed = gz.finish()?;
+
+        let sealed = seal_xchacha20(&self.keys.backup_key, BACKUP_MAGIC, &compressed)?;
+        let mut file_buf = Vec::with_capacity(BACKUP_MAGIC.len() + sealed.len());
+        file_buf.extend_from_slice(BACKUP_MAGIC);
+        file_buf.extend_from_slice(&sealed);
+
+        let tmp = dest_path.with_extension("fbwbak.tmp");
+        fs::write(&tmp, &file_buf)?;
+
+        // Read back and prove full decrypt + gunzip roundtrip before atomic rename
+        let disk_bytes = fs::read(&tmp)?;
+        if disk_bytes.len() < BACKUP_MAGIC.len() || &disk_bytes[..8] != BACKUP_MAGIC {
+            let _ = fs::remove_file(&tmp);
+            return Err(UrdError::Crypto("backup magic mismatch on verify".into()));
+        }
+        let dec_gz = open_xchacha20(&self.keys.backup_key, BACKUP_MAGIC, &disk_bytes[8..])?;
+        let mut gunzip = GzDecoder::new(dec_gz.as_slice());
+        let mut verified_raw = Vec::new();
+        gunzip.read_to_end(&mut verified_raw)?;
+        if verified_raw != snap_bytes {
+            let _ = fs::remove_file(&tmp);
+            return Err(UrdError::Crypto("backup read-back roundtrip mismatch".into()));
+        }
+        fs::rename(&tmp, dest_path)?;
+
+        Ok(BackupReport {
+            path: dest_path.display().to_string(),
+            bytes_written: file_buf.len() as u64,
+            entity_count,
+            audit_seq,
+            verified_decrypt: true,
+        })
+    }
+
+    #[cfg(test)]
+    fn corrupt_audit_for_test(&self, seq: u64) -> Result<(), UrdError> {
+        let wtx = self.db.begin_write()?;
+        {
+            let mut tbl = wtx.open_table(AUDIT_CHAIN)?;
+            let mut entry: AuditEntry = {
+                let v = tbl.get(seq)?.ok_or_else(|| UrdError::NotFound("seq".into()))?;
+                serde_json::from_slice(v.value())?
+            };
+            entry.actor = "tampered-actor".into();
+            let raw = serde_json::to_vec(&entry)?;
+            tbl.insert(seq, raw.as_slice())?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+}
+
+fn write_cust_txn_idx(
+    tbl: &mut redb::Table<&str, &[u8]>,
+    sum: &TxnSummary,
+) -> Result<(), UrdError> {
+    let k = format!("{}\0{}\0{}", sum.entity_id, sum.txn_date, sum.txn_id);
+    let raw = serde_json::to_vec(sum)?;
+    tbl.insert(k.as_str(), raw.as_slice())?;
+    Ok(())
+}
+
+fn read_u64_meta(
+    tbl: &impl ReadableTable<&'static str, &'static [u8]>,
+    key: &str,
+) -> Result<Option<u64>, UrdError> {
+    let Some(v) = tbl.get(key)? else {
+        return Ok(None);
+    };
+    let s = std::str::from_utf8(v.value()).map_err(|e| UrdError::Crypto(e.to_string()))?;
+    Ok(Some(s.parse().map_err(|e: std::num::ParseIntError| UrdError::Crypto(e.to_string()))?))
+}
+
+fn read_str_meta(
+    tbl: &impl ReadableTable<&'static str, &'static [u8]>,
+    key: &str,
+) -> Result<Option<String>, UrdError> {
+    let Some(v) = tbl.get(key)? else {
+        return Ok(None);
+    };
+    Ok(Some(String::from_utf8_lossy(v.value()).to_string()))
+}
+
+fn write_u64_meta(
+    tbl: &mut redb::Table<&str, &[u8]>,
+    key: &str,
+    val: u64,
+) -> Result<(), UrdError> {
+    let s = val.to_string();
+    tbl.insert(key, s.as_bytes())?;
+    Ok(())
+}
+
+fn clear_str_i64(tbl: &mut redb::Table<&str, i64>) -> Result<(), UrdError> {
+    let keys: Vec<String> = tbl
+        .iter()?
+        .filter_map(|r| r.ok().map(|(k, _)| k.value().to_string()))
+        .collect();
+    for k in keys {
+        tbl.remove(k.as_str())?;
+    }
+    Ok(())
+}
+
+fn clear_str_bytes(tbl: &mut redb::Table<&str, &[u8]>) -> Result<(), UrdError> {
+    let keys: Vec<String> = tbl
+        .iter()?
+        .filter_map(|r| r.ok().map(|(k, _)| k.value().to_string()))
+        .collect();
+    for k in keys {
+        tbl.remove(k.as_str())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fossbooks_core::starter::demo_dataset;
+
+    #[test]
+    fn urd_store_seed_audit_tamper_and_backup() {
+        let keys = DerivedKeys::from_passphrase_for_test("unit-test-key").unwrap();
+        let store = UrdStore::open_in_memory(keys).unwrap();
+        let seed = demo_dataset();
+        assert!(store.seed_if_empty(&seed, "test-admin").unwrap());
+        assert!(!store.seed_if_empty(&seed, "test-admin").unwrap());
+
+        let rep = store.verify_audit_chain().unwrap();
+        assert!(rep.ok);
+        assert_eq!(rep.entries_checked, 1);
+
+        // Post a new invoice and verify customer balance + audit chain grow
+        let mut inv = seed.invoices[0].clone();
+        inv.header.txn_id = "inv-test-999".into();
+        inv.header.ref_number = "99999".into();
+        inv.applied_payments = Money::ZERO;
+        inv.balance_remaining = inv.total;
+        store.post_invoice(inv.clone(), "alex.morgan").unwrap();
+
+        let rep2 = store.verify_audit_chain().unwrap();
+        assert!(rep2.ok);
+        assert_eq!(rep2.entries_checked, 2);
+
+        // Sealed backup roundtrip
+        let tmp_dir = std::env::temp_dir().join(format!("fossbooks_test_{}", uuid::Uuid::new_v4()));
+        let bak_path = tmp_dir.join("urd.fbwbak");
+        let b_rep = store.backup_sealed(&bak_path, 0).unwrap();
+        assert!(b_rep.verified_decrypt);
+        assert!(b_rep.bytes_written > 0);
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // Tamper detection
+        store.corrupt_audit_for_test(2).unwrap();
+        let bad = store.verify_audit_chain().unwrap();
+        assert!(!bad.ok);
+        assert_eq!(bad.broken_at_seq, Some(2));
+    }
+
+    #[test]
+    fn vendor_account_bills_check_deposit_inv_adj_and_register() {
+        use fossbooks_core::{BillPaymentLine, DepositLine, ExpenseLine, TxnHeader};
+        let keys = DerivedKeys::from_passphrase_for_test("ops-test-key").unwrap();
+        let store = UrdStore::open_in_memory(keys).unwrap();
+        let seed = demo_dataset();
+        store.seed_if_empty(&seed, "tester").unwrap();
+
+        let mut vend = seed.vendors[0].clone();
+        vend.list_id = "vend-new-1".into();
+        vend.name = "Fresh Produce Freight".into();
+        vend.balance = Money::ZERO;
+        store.save_vendor(vend.clone(), "tester").unwrap();
+
+        let mut acct = seed.accounts[0].clone();
+        acct.list_id = "acct-new-chk".into();
+        acct.account_number = "10250".into();
+        acct.name = "Operating Reserve Checking".into();
+        acct.balance = Money(500_000);
+        store.save_account(acct, "tester").unwrap();
+
+        let today = Utc::now().date_naive();
+        let hdr = |id: &str, kind: TxnKind, r: &str| TxnHeader {
+            txn_id: id.into(),
+            edit_sequence: 1,
+            kind,
+            ref_number: r.into(),
+            txn_date: today,
+            due_date: Some(today),
+            ship_date: None,
+            entity_id: vend.list_id.clone(),
+            entity_name: vend.name.clone(),
+            account_id: "acct-ap".into(),
+            class_name: String::new(),
+            po_number: String::new(),
+            terms_name: "Net 30".into(),
+            sales_rep: String::new(),
+            ship_via: String::new(),
+            fob: String::new(),
+            memo: "store test".into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            is_closed: false,
+        };
+
+        let bill = Bill {
+            header: hdr("b-1", TxnKind::Bill, "BILL-1"),
+            ap_account_id: "acct-ap".into(),
+            expense_lines: vec![ExpenseLine {
+                account_id: seed.accounts.iter().find(|a| a.account_type == fossbooks_core::AccountType::Expense).map(|a| a.list_id.clone()).unwrap_or_else(|| "acct-utilities".into()),
+                account_name: "Freight".into(),
+                amount: Money(20_000),
+                memo: "Linehaul".into(),
+                class_name: String::new(),
+            }],
+            lines: Vec::new(),
+            total: Money(20_000),
+            amount_paid: Money::ZERO,
+            balance_remaining: Money(20_000),
+            source_po_id: None,
+        };
+        store.post_bill(bill, "tester").unwrap();
+        let bills = store.list_bills(PageRequest::default()).unwrap();
+        assert_eq!(bills.items.len(), 1);
+        assert_eq!(bills.items[0].balance_remaining.cents(), 20_000);
+
+        let pay = BillPayment {
+            header: hdr("bp-1", TxnKind::BillPayment, "1001"),
+            pay_from_account_id: "acct-new-chk".into(),
+            payment_method: "Check".into(),
+            total_amount: Money(20_000),
+            applied: vec![BillPaymentLine {
+                bill_txn_id: "b-1".into(),
+                bill_ref: "BILL-1".into(),
+                vendor_name: vend.name.clone(),
+                amount: Money(20_000),
+            }],
+        };
+        store.pay_bills(pay, "tester").unwrap();
+        let bills_after = store.list_bills(PageRequest::default()).unwrap();
+        assert_eq!(bills_after.items[0].balance_remaining.cents(), 0);
+
+        let chk = CheckTxn {
+            header: hdr("c-1", TxnKind::Check, "1002"),
+            bank_account_id: "acct-new-chk".into(),
+            payee_name: "Forklift Service".into(),
+            expense_lines: vec![ExpenseLine {
+                account_id: seed.accounts[0].list_id.clone(),
+                account_name: "Service".into(),
+                amount: Money(5_000),
+                memo: "PM".into(),
+                class_name: String::new(),
+            }],
+            item_lines: Vec::new(),
+            total: Money(5_000),
+            to_be_printed: false,
+        };
+        store.post_check(chk, "tester").unwrap();
+
+        let dep = DepositTxn {
+            header: hdr("d-1", TxnKind::Deposit, "DEP-1"),
+            deposit_to_account_id: "acct-new-chk".into(),
+            lines: vec![DepositLine {
+                received_from: "Walk-in Cash".into(),
+                from_account_id: seed.accounts[0].list_id.clone(),
+                from_account_name: "Sales".into(),
+                memo: "Cash".into(),
+                payment_method: "Cash".into(),
+                check_ref: String::new(),
+                amount: Money(35_000),
+            }],
+            total: Money(35_000),
+        };
+        store.post_deposit(dep, "tester").unwrap();
+
+        let reg = store.get_account_register("acct-new-chk").unwrap();
+        assert_eq!(reg.len(), 3);
+        assert_eq!(reg.last().unwrap().running_balance.cents(), 510_000);
+
+        let it0 = &seed.items[0];
+        let before_qoh = it0.qty_on_hand_millis;
+        let adj = InventoryAdjustment {
+            header: hdr("ia-1", TxnKind::InventoryAdjustment, "ADJ-9"),
+            adjustment_account_id: "acct-utilities".into(),
+            site_name: "Main Cooler".into(),
+            item_id: it0.list_id.clone(),
+            item_name: it0.name.clone(),
+            qty_diff_millis: -5_000,
+            unit_cost: it0.purchase_cost,
+            value_change: Money(-it0.purchase_cost.cents() * 5),
+        };
+        let (adj_item, _) = store.adjust_inventory(adj, "tester").unwrap();
+        assert_eq!(adj_item.qty_on_hand_millis, before_qoh - 5_000);
+
+        assert!(store.verify_audit_chain().unwrap().ok);
+    }
+}

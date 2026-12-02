@@ -1,0 +1,20 @@
+[package]
+name = "fossbooks-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fossbooks-core.workspace = true
+fossbooks-urd.workspace = true
+fossbooks-proto.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "fossbooks-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fossbooks-core.workspace = true
+fossbooks-print.workspace = true
+fossbooks-proto.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+eframe.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
