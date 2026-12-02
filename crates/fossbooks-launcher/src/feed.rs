@@ -83,12 +83,22 @@ pub struct LauncherInstalledState {
 impl Default for LauncherInstalledState {
     fn default() -> Self {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"C:\FOSSBooks".into());
-        let install_dir = PathBuf::from(&local)
-            .join("Programs")
-            .join("FOSSBooks")
+        let exe_sibling_dir = std::env::current_exe().ok().and_then(|p| {
+            let dir = p.parent()?.to_path_buf();
+            if dir.join("branding").join("branding.json").exists() || dir.join("fossbooks.exe").exists() {
+                Some(dir)
+            } else {
+                None
+            }
+        });
+        let install_dir = exe_sibling_dir
+            .unwrap_or_else(|| PathBuf::from(&local).join("Programs").join("FOSSBooks"))
             .to_string_lossy()
             .into_owned();
-        let default_feed = detect_default_feed_url();
+        let default_feed = load_install_branding(Path::new(&install_dir))
+            .map(|b| b.upstream_feed_url)
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(detect_default_feed_url);
         let mut components = BTreeMap::new();
         for (id, exe) in [
             ("fossbooks-desktop", "fossbooks.exe"),
@@ -132,6 +142,32 @@ pub fn launcher_data_dir() -> PathBuf {
 
 pub fn detect_default_feed_url() -> String {
     DEFAULT_GITHUB_FEED_URL.to_string()
+}
+
+pub fn load_install_branding(install_dir: &Path) -> Option<fossbooks_print::FormBranding> {
+    let local_brand = install_dir.join("branding");
+    if local_brand.join("branding.json").exists() {
+        if let Ok(b) = fossbooks_print::FormBranding::load_from_dir(&local_brand) {
+            return Some(b);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sib = dir.join("branding");
+            if sib.join("branding.json").exists() {
+                if let Ok(b) = fossbooks_print::FormBranding::load_from_dir(&sib) {
+                    return Some(b);
+                }
+            }
+        }
+    }
+    let user_dir = fossbooks_print::FormBranding::default_user_branding_dir();
+    if user_dir.join("branding.json").exists() {
+        if let Ok(b) = fossbooks_print::FormBranding::load_from_dir(&user_dir) {
+            return Some(b);
+        }
+    }
+    None
 }
 
 pub fn detect_installed_version(
@@ -637,6 +673,61 @@ mod tests {
         };
         apply_component_update_with_persist(&mut state, &comp, &bin, false).unwrap();
         assert_eq!(state.components["fossbooks-desktop"].version, "27.001.099");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upstream_update_preserves_rebranded_install_dir_and_branding_files() {
+        let dir = std::env::temp_dir().join(format!("fb_rebrand_upd_{}", uuid::Uuid::new_v4()));
+        let feed_dir = dir.join("feed");
+        let install_dir = dir.join("ClientBooks");
+        let brand_dir = install_dir.join("branding");
+        let icons_dir = install_dir.join("icons");
+        fs::create_dir_all(&feed_dir).unwrap();
+        fs::create_dir_all(&brand_dir).unwrap();
+        fs::create_dir_all(&icons_dir).unwrap();
+
+        let brand_json = r#"{"company_name":"Client Co","app_display_name":"ClientBooks 27","brand_slug":"client","apply_ui_theme":true}"#;
+        let logo_bytes = b"png-placeholder-bytes";
+        let ico_bytes = b"ico-placeholder-bytes";
+        fs::write(brand_dir.join("branding.json"), brand_json).unwrap();
+        fs::write(brand_dir.join("logo.png"), logo_bytes).unwrap();
+        fs::write(icons_dir.join("brand.ico"), ico_bytes).unwrap();
+        fs::write(install_dir.join("fossbooks.exe"), b"old-binary").unwrap();
+
+        let loaded_b = load_install_branding(&install_dir).expect("should find install branding");
+        assert_eq!(loaded_b.effective_app_name(), "ClientBooks 27");
+
+        let new_bin = feed_dir.join("fossbooks.exe");
+        fs::write(&new_bin, b"new-upstream-v27.001.005-binary").unwrap();
+        let comp = ComponentAsset {
+            id: "fossbooks-desktop".into(),
+            display_name: "FOSSBooks".into(),
+            exe_name: "fossbooks.exe".into(),
+            version: "27.001.005".into(),
+            tag: "v27.001.005".into(),
+            url: "fossbooks.exe".into(),
+            sha256: sha256_file(&new_bin).unwrap(),
+            thumbprint: String::new(),
+            size: 31,
+            notes: "upstream".into(),
+        };
+        let mut state = LauncherInstalledState {
+            install_dir: install_dir.to_string_lossy().into_owned(),
+            feed_url: feed_dir.join("releases.json").to_string_lossy().into_owned(),
+            channel: "stable".into(),
+            etag: String::new(),
+            last_check: String::new(),
+            start_with_fossbooks: true,
+            start_with_windows: false,
+            components: BTreeMap::new(),
+        };
+        apply_component_update_with_persist(&mut state, &comp, &new_bin, false).unwrap();
+
+        assert_eq!(fs::read(install_dir.join("fossbooks.exe")).unwrap(), b"new-upstream-v27.001.005-binary");
+        assert_eq!(fs::read_to_string(brand_dir.join("branding.json")).unwrap(), brand_json);
+        assert_eq!(fs::read(brand_dir.join("logo.png")).unwrap(), logo_bytes);
+        assert_eq!(fs::read(icons_dir.join("brand.ico")).unwrap(), ico_bytes);
         let _ = fs::remove_dir_all(&dir);
     }
 }

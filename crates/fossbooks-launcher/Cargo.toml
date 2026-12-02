@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 fossbooks-core.workspace = true
+fossbooks-print.workspace = true
 eframe.workspace = true
 egui.workspace = true
 image.workspace = true

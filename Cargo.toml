@@ -11,6 +11,7 @@ members = [
     "crates/fossbooks-launcher",
     "crates/fossbooks-web",
     "crates/fossbooks-setup",
+    "crates/fossbooks-brand-studio",
 ]
 
 [workspace.package]

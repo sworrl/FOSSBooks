@@ -816,6 +816,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "fossbooks-brand-studio"
+version = "27.1.4"
+dependencies = [
+ "chrono",
+ "eframe",
+ "egui",
+ "fossbooks-core",
+ "fossbooks-print",
+ "fossbooks-ui",
+ "image",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "fossbooks-core"
 version = "27.1.4"
 dependencies = [
@@ -874,6 +890,7 @@ dependencies = [
  "eframe",
  "egui",
  "fossbooks-core",
+ "fossbooks-print",
  "hex",
  "image",
  "serde",

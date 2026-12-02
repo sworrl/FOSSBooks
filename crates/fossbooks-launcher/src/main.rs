@@ -10,10 +10,11 @@ use egui::{
 };
 use feed::{
     apply_component_update, apply_component_update_with_persist, compare_versions,
-    detect_installed_version, download_and_verify_component, fetch_feed, load_installed_state,
-    maybe_run_self_update_helper, save_installed_state, sha256_file, verify_staged_binary,
-    ComponentAsset, InstalledComponentRecord, LauncherFeed, LauncherInstalledState,
-    DEFAULT_GITHUB_FEED_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL, PINNED_THUMBPRINT,
+    detect_installed_version, download_and_verify_component, fetch_feed, load_install_branding,
+    load_installed_state, maybe_run_self_update_helper, save_installed_state, sha256_file,
+    verify_staged_binary, ComponentAsset, InstalledComponentRecord, LauncherFeed,
+    LauncherInstalledState, DEFAULT_GITHUB_FEED_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
+    PINNED_THUMBPRINT,
 };
 use fossbooks_core::FOSSBOOKS_VERSION;
 use startup::{append_launcher_log, is_windows_startup_enabled, set_windows_startup_enabled};
@@ -186,6 +187,7 @@ struct LauncherApp {
     screenshot_frames: usize,
     screenshot_requested: bool,
     screenshot_start: Instant,
+    branding: Option<fossbooks_print::FormBranding>,
 }
 
 impl LauncherApp {
@@ -194,6 +196,7 @@ impl LauncherApp {
         start_hidden_in_tray: bool,
         screenshot_out: Option<PathBuf>,
     ) -> Self {
+        let branding = load_install_branding(Path::new(&state.install_dir));
         let worker_state = Arc::new(Mutex::new(state.clone()));
         let ws_clone = worker_state.clone();
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
@@ -316,6 +319,7 @@ impl LauncherApp {
             screenshot_frames: 0,
             screenshot_requested: false,
             screenshot_start: Instant::now(),
+            branding,
         }
     }
 
@@ -651,6 +655,23 @@ impl eframe::App for LauncherApp {
         let outdated_count = outdated.len();
 
         // 1. ArtCraft-Style Top Header Bar
+        let hdr_accent = self
+            .branding
+            .as_ref()
+            .filter(|b| b.apply_ui_theme)
+            .map(|b| Color32::from_rgb(b.ui_accent_rgb[0], b.ui_accent_rgb[1], b.ui_accent_rgb[2]));
+        let hdr_title = self
+            .branding
+            .as_ref()
+            .map(|b| b.effective_app_name().to_ascii_uppercase())
+            .unwrap_or_else(|| "FOSSBOOKS".into());
+        let hdr_sub = self
+            .branding
+            .as_ref()
+            .filter(|b| !b.app_subtitle.trim().is_empty())
+            .map(|b| b.app_subtitle.trim().to_ascii_uppercase())
+            .unwrap_or_else(|| "A C C O U N T I N G   A P P   S U I T E".into());
+
         egui::TopBottomPanel::top("suite_header")
             .exact_height(46.0)
             .frame(
@@ -661,8 +682,13 @@ impl eframe::App for LauncherApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    if let Some(acc) = hdr_accent {
+                        let (bar_r, _) = ui.allocate_exact_size(Vec2::new(4.0, 18.0), Sense::hover());
+                        ui.painter().rect_filled(bar_r, CornerRadius::same(1), acc);
+                        ui.add_space(4.0);
+                    }
                     ui.label(
-                        RichText::new("FOSSBOOKS")
+                        RichText::new(&hdr_title)
                             .strong()
                             .size(16.0)
                             .color(TEXT_PRIMARY),
@@ -672,7 +698,7 @@ impl eframe::App for LauncherApp {
                     ui.painter().rect_filled(sep_r, CornerRadius::ZERO, BORDER_STRONG);
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("A C C O U N T I N G   A P P   S U I T E")
+                        RichText::new(&hdr_sub)
                             .monospace()
                             .size(10.5)
                             .color(TEXT_MUTED),
@@ -813,6 +839,25 @@ impl eframe::App for LauncherApp {
                         let _ = self
                             .cmd_tx
                             .send(WorkerCmd::CheckFeed(self.state.feed_url.clone()));
+                    }
+                    ui.add_space(6.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("BRAND STUDIO SDK")
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .fill(BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                            .corner_radius(CornerRadius::ZERO)
+                            .min_size(Vec2::new(132.0, 28.0)),
+                        )
+                        .on_hover_text("Open FOSSBooks Brand Studio (white-label package builder)")
+                        .clicked()
+                    {
+                        self.launch_component_exe("fossbooks-brand-studio.exe");
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

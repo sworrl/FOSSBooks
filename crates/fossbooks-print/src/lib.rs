@@ -3,7 +3,10 @@ pub mod ir;
 pub mod pdf;
 pub mod win_gdi;
 
-pub use branding::{load_logo_from_path, FormBranding, LetterheadLayout, LogoImage};
+pub use branding::{
+    encode_multi_ico, extract_palette_from_logo, load_logo_from_path, FormBranding,
+    LetterheadLayout, LogoImage, SampledPalette, DEFAULT_UPSTREAM_FEED_URL,
+};
 pub use ir::{
     build_check_doc, build_check_doc_branded, build_customer_statement_doc,
     build_customer_statement_doc_branded, build_invoice_doc, build_invoice_doc_branded,
@@ -202,5 +205,32 @@ mod tests {
         assert!(String::from_utf8_lossy(&po_pdf).contains("Buyer Approval Signature"));
         let st_pdf = render_pdf(&build_customer_statement_doc_branded(&b, &ds.customers[0], &[]));
         assert!(String::from_utf8_lossy(&st_pdf).contains("/Subtype /Image"));
+    }
+
+    #[test]
+    fn palette_extractor_and_ico_encoder_work_on_chromatic_and_mono_art() {
+        // Chromatic artwork: 60% emerald [20, 110, 48], 40% gold [220, 165, 20]
+        let mut pixels = Vec::with_capacity(16 * 16 * 4);
+        for i in 0..(16 * 16) {
+            if i < 154 {
+                pixels.extend_from_slice(&[20, 110, 48, 255]);
+            } else {
+                pixels.extend_from_slice(&[220, 165, 20, 255]);
+            }
+        }
+        let img = LogoImage::from_rgba(16, 16, pixels).unwrap();
+        let pal = extract_palette_from_logo(&img);
+        assert!(pal.primary_rgb[1] > pal.primary_rgb[0], "expected green primary: {:?}", pal);
+        assert!(pal.accent_rgb[0] > 150, "expected gold accent: {:?}", pal);
+
+        let ico = encode_multi_ico(&img).unwrap();
+        assert_eq!(&ico[0..6], &[0, 0, 1, 0, 6, 0]);
+        assert!(ico.len() > 200);
+
+        // Monochrome artwork fallback
+        let mono_px = [68u8, 72u8, 80u8, 255u8].repeat(16);
+        let mono = LogoImage::from_rgba(4, 4, mono_px).unwrap();
+        let mono_pal = extract_palette_from_logo(&mono);
+        assert_eq!(mono_pal.primary_rgb, [68, 72, 80]);
     }
 }

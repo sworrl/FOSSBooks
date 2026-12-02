@@ -5,8 +5,8 @@ use egui::{CornerRadius, RichText, Stroke, TextureHandle};
 use fossbooks_core::starter::demo_dataset;
 use fossbooks_print::{
     build_customer_statement_doc_branded, build_invoice_doc_branded, build_pick_list_doc_branded,
-    build_purchase_order_doc_branded, build_sales_order_doc_branded, FormBranding,
-    LetterheadLayout, PrintDoc,
+    build_purchase_order_doc_branded, build_sales_order_doc_branded, extract_palette_from_logo,
+    FormBranding, LetterheadLayout, PrintDoc, DEFAULT_UPSTREAM_FEED_URL,
 };
 use std::collections::HashMap;
 
@@ -267,7 +267,7 @@ pub fn render_form_designer(
                             ui.add(
                                 egui::TextEdit::singleline(&mut branding.logo_path)
                                     .hint_text("C:\\path\\to\\logo.png")
-                                    .desired_width(left_w - 165.0),
+                                    .desired_width((left_w - 245.0).max(120.0)),
                             );
                             if ui.button("Load").clicked() {
                                 match printer.load_logo(&branding.logo_path) {
@@ -281,6 +281,23 @@ pub fn render_form_designer(
                                         state.status_msg = e;
                                         state.status_ok = false;
                                     }
+                                }
+                            }
+                            if ui.button("Sample Colors").clicked() {
+                                if branding.logo_image.is_none() && !branding.logo_path.trim().is_empty() {
+                                    if let Ok(img) = printer.load_logo(&branding.logo_path) {
+                                        branding.logo_image = Some(img);
+                                    }
+                                }
+                                if let Some(img) = branding.logo_image.as_ref() {
+                                    let sampled = extract_palette_from_logo(img);
+                                    branding.apply_sampled_palette(sampled);
+                                    branding.apply_ui_theme = true;
+                                    state.status_msg = "Sampled brand palette from logo artwork".into();
+                                    state.status_ok = true;
+                                } else {
+                                    state.status_msg = "Load a PNG or JPEG logo first to sample colors".into();
+                                    state.status_ok = false;
                                 }
                             }
                             if ui.button("Clear").clicked() {
@@ -396,6 +413,46 @@ pub fn render_form_designer(
                                     .desired_width((left_w - 145.0).max(180.0)),
                             );
                         });
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.strong(RichText::new("6. App UI Branding & Upstream Feed").color(pal.domain_title));
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut branding.apply_ui_theme,
+                            "Apply Brand Colors & Display Name to App UI",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("App Name:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut branding.app_display_name)
+                                    .hint_text("FOSSBooks 27")
+                                    .desired_width((left_w - 145.0).max(180.0)),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("UI Primary:");
+                            ui.color_edit_button_srgb(&mut branding.ui_primary_rgb);
+                            ui.label("Accent:");
+                            ui.color_edit_button_srgb(&mut branding.ui_accent_rgb);
+                            ui.label("Sidebar:");
+                            ui.color_edit_button_srgb(&mut branding.ui_sidebar_rgb);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Upstream Feed:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut branding.upstream_feed_url)
+                                    .hint_text(DEFAULT_UPSTREAM_FEED_URL)
+                                    .desired_width((left_w - 155.0).max(160.0)),
+                            );
+                        });
+                        ui.label(
+                            RichText::new(
+                                "Internal customer branding saves to local FOSSBooks settings; use FOSSBooks Brand Studio for standalone rebranded installers.",
+                            )
+                            .small()
+                            .color(pal.text_muted),
+                        );
                                 });
                             });
                     });

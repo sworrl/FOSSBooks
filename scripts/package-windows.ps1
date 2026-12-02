@@ -41,19 +41,21 @@ if ($LASTEXITCODE -ne 0) { throw "build_assets.py failed" }
 python "$Root\scripts\build_icons.py"
 if ($LASTEXITCODE -ne 0) { throw "build_icons.py failed" }
 
-Write-Host "=== 3. Build 64-bit release binaries (fossbooks-db, fossbooks-desktop, fossbooks-launcher) ==="
-Get-Process fossbooks-db,fossbooks-launcher -ErrorAction SilentlyContinue | Stop-Process -Force
-cargo build --release -p fossbooks-db -p fossbooks-desktop -p fossbooks-launcher
+Write-Host "=== 3. Build 64-bit release binaries (fossbooks-db, fossbooks-desktop, fossbooks-launcher, fossbooks-brand-studio) ==="
+Get-Process fossbooks-db,fossbooks-launcher,fossbooks-brand-studio -ErrorAction SilentlyContinue | Stop-Process -Force
+cargo build --release -p fossbooks-db -p fossbooks-desktop -p fossbooks-launcher -p fossbooks-brand-studio
 if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
 
 $appExe      = "$Root\target\release\fossbooks.exe"
 $dbExe       = "$Root\target\release\fossbooks-db.exe"
 $launcherExe = "$Root\target\release\fossbooks-launcher.exe"
+$studioExe   = "$Root\target\release\fossbooks-brand-studio.exe"
 
 Write-Host "=== 4. Sign release EXEs ==="
 Sign-Binary $appExe $cert
 Sign-Binary $dbExe $cert
 Sign-Binary $launcherExe $cert
+Sign-Binary $studioExe $cert
 
 Write-Host "=== 5. Pack signed payload.fbpkg ==="
 $payloadPath = "$Root\target\release\payload.fbpkg"
@@ -63,6 +65,7 @@ $packArgs = @(
     "fossbooks.exe=$appExe",
     "fossbooks-db.exe=$dbExe",
     "fossbooks-launcher.exe=$launcherExe",
+    "fossbooks-brand-studio.exe=$studioExe",
     "icons/fossbooks.ico=$Root\assets\branding\fossbooks.ico",
     "icons/fossbooks-db.ico=$Root\assets\branding\fossbooks-db.ico",
     "icons/fossbooks-file.ico=$Root\assets\branding\fossbooks-file.ico"
@@ -105,6 +108,7 @@ if ($hasClientBranding) {
     Copy-Item $appExe "$clientAppDir\fossbooks.exe" -Force
     Copy-Item $dbExe "$clientAppDir\fossbooks-db.exe" -Force
     Copy-Item $launcherExe "$clientAppDir\fossbooks-launcher.exe" -Force
+    Copy-Item $studioExe "$clientAppDir\fossbooks-brand-studio.exe" -Force
     Copy-Item (Join-Path $resolvedBranding "*") $clientBrandDest -Force
 
     Write-Host "=== 7. Sign client-branded installer & verify ==="
@@ -122,11 +126,13 @@ New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 $distApp      = "$distDir\fossbooks.exe"
 $distDb       = "$distDir\fossbooks-db.exe"
 $distLauncher = "$distDir\fossbooks-launcher.exe"
+$distStudio   = "$distDir\fossbooks-brand-studio.exe"
 $distSetup    = "$distDir\FOSSBooks-Setup-$Version-x64.exe"
 
 Copy-Item $appExe $distApp -Force
 Copy-Item $dbExe $distDb -Force
 Copy-Item $launcherExe $distLauncher -Force
+Copy-Item $studioExe $distStudio -Force
 Copy-Item "$Root\target\release\fossbooks-setup.exe" $distSetup -Force
 
 Write-Host "=== 7. Sign installer & verify all artifacts in dist/ ==="
@@ -141,10 +147,11 @@ $compInfo = @{
     "fossbooks.exe" = @{ id = "fossbooks-desktop"; display = "FOSSBooks"; notes = "64-bit desktop accounting & wholesale ERP" }
     "fossbooks-db.exe" = @{ id = "fossbooks-db"; display = "Urðarbrunnr DB"; notes = "Encrypted multi-user database server" }
     "fossbooks-launcher.exe" = @{ id = "fossbooks-launcher"; display = "FOSSLauncher"; notes = "System tray suite updater & launcher" }
+    "fossbooks-brand-studio.exe" = @{ id = "fossbooks-brand-studio"; display = "Brand Studio"; notes = "White-label branding SDK, palette sampler & package builder" }
     $setupLeaf = @{ id = "fossbooks-setup"; display = "FOSSSetup"; notes = "Signed 64-bit Windows installer" }
 }
 
-foreach ($f in @($distSetup, $distApp, $distDb, $distLauncher)) {
+foreach ($f in @($distSetup, $distApp, $distDb, $distLauncher, $distStudio)) {
     $v = Get-AuthenticodeSignature $f
     if ($v.Status -ne "Valid") {
         throw "Verification failed for $f : $($v.Status)"

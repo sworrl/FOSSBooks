@@ -352,6 +352,7 @@ def measured_exe_sizes_mb() -> list[tuple[str, float, tuple[int, int, int]]]:
         ("fossbooks.exe (Desktop GUI)", "fossbooks.exe", ACCENT_BLUE),
         ("fossbooks-db.exe (DB Server)", "fossbooks-db.exe", ACCENT_GREEN),
         ("fossbooks-launcher.exe (Tray Updater)", "fossbooks-launcher.exe", ACCENT_TEAL),
+        ("fossbooks-brand-studio.exe (Brand SDK)", "fossbooks-brand-studio.exe", ACCENT_PURPLE),
         ("FOSSBooks-Setup-27.001.004-x64.exe", "FOSSBooks-Setup-27.001.004-x64.exe", ACCENT_AMBER),
     ]
     rows = []
@@ -422,16 +423,16 @@ def build_editions_and_footprint_chart() -> str:
     axis_max = max(14.0, float(int(max_mb) + 3))
     r_bar_left = rx1 + 22
     r_bar_max = rx2 - rx1 - 150
-    r_top = ry1 + 96
-    r_bot = ry1 + 400
+    r_top = ry1 + 88
+    r_bot = ry1 + 418
     r_step = (r_bot - r_top) // len(bins)
 
     for idx, (label, mb, color) in enumerate(bins):
         by = r_top + idx * r_step
         draw.text((r_bar_left, by), label, font=F_BODY, fill=TEXT)
         bw = max(8, int((mb / axis_max) * r_bar_max))
-        draw.rounded_rectangle([r_bar_left, by + 26, r_bar_left + bw, by + 50], radius=4, fill=color)
-        draw.text((r_bar_left + bw + 10, by + 28), f"{mb:.2f} MiB", font=F_MONO, fill=TEXT)
+        draw.rounded_rectangle([r_bar_left, by + 24, r_bar_left + bw, by + 44], radius=4, fill=color)
+        draw.text((r_bar_left + bw + 10, by + 24), f"{mb:.2f} MiB", font=F_MONO, fill=TEXT)
 
     # Highlight box with architectural specs
     draw.rounded_rectangle([rx1 + 22, ry1 + 432, rx2 - 22, ry2 - 22], radius=8, fill=CARD, outline=BORDER, width=1)

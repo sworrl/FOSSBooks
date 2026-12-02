@@ -1,6 +1,10 @@
+use image::ImageEncoder;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub const DEFAULT_UPSTREAM_FEED_URL: &str =
+    "https://github.com/sworrl/FOSSBooks/releases/latest/download/releases.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LetterheadLayout {
@@ -147,6 +151,198 @@ pub struct FormBranding {
     pub payment_instructions: String,
     pub footer_note: String,
     pub thank_you_line: String,
+
+    // SDK / App UI white-label & upstream update fields
+    pub app_display_name: String,
+    pub app_subtitle: String,
+    pub brand_slug: String,
+    pub apply_ui_theme: bool,
+    pub ui_primary_rgb: [u8; 3],
+    pub ui_accent_rgb: [u8; 3],
+    pub ui_sidebar_rgb: [u8; 3],
+    pub upstream_feed_url: String,
+    pub preserve_branding_on_update: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampledPalette {
+    pub primary_rgb: [u8; 3],
+    pub accent_rgb: [u8; 3],
+    pub band_fill_rgb: [u8; 3],
+    pub border_rgb: [u8; 3],
+    pub ui_sidebar_rgb: [u8; 3],
+}
+
+fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        ((a[0] as f32) * (1.0 - t) + (b[0] as f32) * t).round() as u8,
+        ((a[1] as f32) * (1.0 - t) + (b[1] as f32) * t).round() as u8,
+        ((a[2] as f32) * (1.0 - t) + (b[2] as f32) * t).round() as u8,
+    ]
+}
+
+fn color_dist_sq(a: [u8; 3], b: [u8; 3]) -> i32 {
+    let dr = a[0] as i32 - b[0] as i32;
+    let dg = a[1] as i32 - b[1] as i32;
+    let db = a[2] as i32 - b[2] as i32;
+    dr * dr + dg * dg + db * db
+}
+
+/// Samples dominant brand colors from non-transparent logo artwork pixels.
+pub fn extract_palette_from_logo(img: &LogoImage) -> SampledPalette {
+    // 36 hue bins + 1 neutral dark/mid fallback bin
+    let mut sum_r = [0u64; 36];
+    let mut sum_g = [0u64; 36];
+    let mut sum_b = [0u64; 36];
+    let mut weight = [0u64; 36];
+    let mut neutral_sum = [0u64; 3];
+    let mut neutral_count = 0u64;
+
+    let step = ((img.rgba.len() / 4) / 8000).max(1);
+    for (idx, px) in img.rgba.chunks_exact(4).enumerate() {
+        if idx % step != 0 || px[3] < 128 {
+            continue;
+        }
+        let (r, g, b) = (px[0], px[1], px[2]);
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let chroma = max_c - min_c;
+        // Skip near-white canvas and near-black outlines when scanning brand tones
+        if max_c > 244 && min_c > 235 {
+            continue;
+        }
+        if chroma < 24 {
+            if max_c >= 28 && max_c <= 215 {
+                neutral_sum[0] += r as u64;
+                neutral_sum[1] += g as u64;
+                neutral_sum[2] += b as u64;
+                neutral_count += 1;
+            }
+            continue;
+        }
+        let rf = r as f32 / 255.0;
+        let gf = g as f32 / 255.0;
+        let bf = b as f32 / 255.0;
+        let d = (max_c - min_c) as f32 / 255.0;
+        let hue = if max_c == r {
+            ((gf - bf) / d).rem_euclid(6.0)
+        } else if max_c == g {
+            (bf - rf) / d + 2.0
+        } else {
+            (rf - gf) / d + 4.0
+        };
+        let bin = ((hue / 6.0 * 36.0).floor() as usize).min(35);
+        // Area-dominant weighting with moderate chroma preference so background brand fills beat small highlights
+        let w = 10 + (chroma as u64 / 32);
+        sum_r[bin] += r as u64 * w;
+        sum_g[bin] += g as u64 * w;
+        sum_b[bin] += b as u64 * w;
+        weight[bin] += w;
+    }
+
+    let mut ranked: Vec<(usize, u64, [u8; 3])> = (0..36)
+        .filter(|&i| weight[i] > 0)
+        .map(|i| {
+            let w = weight[i];
+            let rgb = [
+                (sum_r[i] / w) as u8,
+                (sum_g[i] / w) as u8,
+                (sum_b[i] / w) as u8,
+            ];
+            (i, w, rgb)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let primary_rgb = if let Some((_, _, rgb)) = ranked.first() {
+        *rgb
+    } else if neutral_count > 0 {
+        [
+            (neutral_sum[0] / neutral_count) as u8,
+            (neutral_sum[1] / neutral_count) as u8,
+            (neutral_sum[2] / neutral_count) as u8,
+        ]
+    } else {
+        [30, 58, 95]
+    };
+
+    let accent_rgb = ranked
+        .iter()
+        .skip(1)
+        .find(|(_, _, rgb)| color_dist_sq(primary_rgb, *rgb) >= 6400)
+        .map(|(_, _, rgb)| *rgb)
+        .unwrap_or_else(|| {
+            let luma = (primary_rgb[0] as u16 * 30
+                + primary_rgb[1] as u16 * 59
+                + primary_rgb[2] as u16 * 11)
+                / 100;
+            if luma < 90 {
+                mix_rgb(primary_rgb, [216, 168, 42], 0.45)
+            } else {
+                mix_rgb(primary_rgb, [24, 148, 82], 0.40)
+            }
+        });
+
+    SampledPalette {
+        primary_rgb,
+        accent_rgb,
+        band_fill_rgb: mix_rgb(primary_rgb, [255, 255, 255], 0.90),
+        border_rgb: mix_rgb(primary_rgb, [255, 255, 255], 0.66),
+        ui_sidebar_rgb: mix_rgb(primary_rgb, [14, 18, 24], 0.58),
+    }
+}
+
+/// Encodes a LogoImage into a multi-resolution PNG-inside-ICO Windows icon file.
+pub fn encode_multi_ico(img: &LogoImage) -> Result<Vec<u8>, String> {
+    let src = image::RgbaImage::from_raw(img.width_px, img.height_px, (*img.rgba).clone())
+        .ok_or_else(|| "invalid source RGBA buffer for ICO".to_string())?;
+    let sizes: &[u32] = &[16, 32, 48, 64, 128, 256];
+    let mut frames: Vec<(u32, Vec<u8>)> = Vec::with_capacity(sizes.len());
+    for &s in sizes {
+        let resized = image::imageops::resize(
+            &src,
+            s,
+            s,
+            image::imageops::FilterType::Lanczos3,
+        );
+        let mut png_bytes = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+        encoder
+            .write_image(
+                resized.as_raw(),
+                s,
+                s,
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|e| format!("encode ICO PNG {s}x{s}: {e}"))?;
+        frames.push((s, png_bytes));
+    }
+
+    let count = frames.len() as u16;
+    let mut out = Vec::with_capacity(6 + (count as usize) * 16 + frames.iter().map(|f| f.1.len()).sum::<usize>());
+    // ICONDIR
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+
+    let mut offset = 6u32 + (count as u32) * 16;
+    for (s, png) in &frames {
+        let dim = if *s >= 256 { 0u8 } else { *s as u8 };
+        out.push(dim);
+        out.push(dim);
+        out.push(0);
+        out.push(0);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += png.len() as u32;
+    }
+    for (_, png) in frames {
+        out.extend_from_slice(&png);
+    }
+    Ok(out)
 }
 
 impl Default for FormBranding {
@@ -204,7 +400,63 @@ impl FormBranding {
             payment_instructions: String::new(),
             footer_note: "Printed with FOSSBooks 27 Vector Print Engine".into(),
             thank_you_line: "Thank you for your business.".into(),
+
+            app_display_name: String::new(),
+            app_subtitle: String::new(),
+            brand_slug: String::new(),
+            apply_ui_theme: false,
+            ui_primary_rgb: [30, 58, 95],
+            ui_accent_rgb: [78, 158, 25],
+            ui_sidebar_rgb: [22, 31, 46],
+            upstream_feed_url: DEFAULT_UPSTREAM_FEED_URL.into(),
+            preserve_branding_on_update: true,
         }
+    }
+
+    pub fn effective_app_name(&self) -> &str {
+        let t = self.app_display_name.trim();
+        if t.is_empty() {
+            "FOSSBooks 27"
+        } else {
+            t
+        }
+    }
+
+    pub fn effective_slug(&self) -> String {
+        let raw = if !self.brand_slug.trim().is_empty() {
+            self.brand_slug.trim()
+        } else if !self.app_display_name.trim().is_empty() {
+            self.app_display_name.trim()
+        } else {
+            self.company_name.trim()
+        };
+        let mut slug = String::new();
+        let mut last_dash = false;
+        for ch in raw.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                last_dash = false;
+            } else if !last_dash && !slug.is_empty() {
+                slug.push('-');
+                last_dash = true;
+            }
+        }
+        let trimmed = slug.trim_matches('-').to_string();
+        if trimmed.is_empty() {
+            "custom-brand".into()
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn apply_sampled_palette(&mut self, pal: SampledPalette) {
+        self.primary_rgb = pal.primary_rgb;
+        self.accent_rgb = pal.accent_rgb;
+        self.band_fill_rgb = pal.band_fill_rgb;
+        self.border_rgb = pal.border_rgb;
+        self.ui_primary_rgb = pal.primary_rgb;
+        self.ui_accent_rgb = pal.accent_rgb;
+        self.ui_sidebar_rgb = pal.ui_sidebar_rgb;
     }
 
     pub fn formatted_address_lines(&self) -> Vec<String> {

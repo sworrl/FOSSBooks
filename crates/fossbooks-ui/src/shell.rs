@@ -2,7 +2,7 @@ use crate::client::{refresh_all, AppSnapshot, BackendBridge};
 use crate::icons::{paint_icon, QbIcon};
 use crate::print_preview::{render_print_preview_modal, NoopPrintHandle, PrintHandle, PrintPreviewState};
 use crate::theme::{
-    apply_qb_theme, load_theme_mode, save_theme_mode, QbPalette, ThemeMode,
+    apply_qb_theme_with_palette, load_theme_mode, save_theme_mode, QbPalette, ThemeMode,
 };
 use crate::updater_ui::{
     NoopUpdaterHandle, ReleaseManifestInfo, UpdaterEvent, UpdaterHandle, UpdaterSettings,
@@ -41,7 +41,7 @@ use egui::{
     RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use fossbooks_core::reports::ReportKind;
-use fossbooks_core::{AccountType, WriteMode, FOSSBOOKS_BRAND, FOSSBOOKS_VERSION};
+use fossbooks_core::{AccountType, WriteMode, FOSSBOOKS_VERSION};
 use fossbooks_print::{
     build_check_doc_branded, build_customer_statement_doc_branded, build_invoice_doc_branded,
     build_pick_list_doc_branded, build_purchase_order_doc_branded, build_sales_order_doc_branded,
@@ -65,8 +65,10 @@ pub struct FossBooksApp {
     snap: AppSnapshot,
     fonts_loaded: bool,
     applied_dark: Option<bool>,
+    applied_theme_sig: u64,
     theme_mode: ThemeMode,
     logo_tex: Option<TextureHandle>,
+    custom_logo_tex: Option<(u64, TextureHandle)>,
     open_tabs: Vec<OpenTab>,
     active_tab: OpenTab,
     find_modal_open: bool,
@@ -163,8 +165,10 @@ impl FossBooksApp {
             snap,
             fonts_loaded: false,
             applied_dark: None,
+            applied_theme_sig: 0,
             theme_mode,
             logo_tex: None,
+            custom_logo_tex: None,
             open_tabs: vec![OpenTab::Home],
             active_tab: OpenTab::Home,
             find_modal_open: false,
@@ -464,17 +468,56 @@ fn chrome_win_btn(
 impl eframe::App for FossBooksApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let want_dark = self.theme_mode.resolve_is_dark(ctx);
-        if self.applied_dark != Some(want_dark) {
+        let pal = QbPalette::for_dark_branded(want_dark, &self.branding);
+        let theme_sig: u64 = {
+            let b = &self.branding;
+            let mut h: u64 = if b.apply_ui_theme { 0x9e37_79b9 } else { 1 };
+            for byte in b
+                .ui_primary_rgb
+                .into_iter()
+                .chain(b.ui_accent_rgb)
+                .chain(b.ui_sidebar_rgb)
+            {
+                h = h.wrapping_mul(131).wrapping_add(byte as u64);
+            }
+            h
+        };
+        if self.applied_dark != Some(want_dark) || self.applied_theme_sig != theme_sig {
             let load_fonts = !self.fonts_loaded;
-            apply_qb_theme(ctx, want_dark, load_fonts);
+            apply_qb_theme_with_palette(ctx, want_dark, load_fonts, &pal);
             if load_fonts {
                 self.bridge.set_repaint_ctx(ctx.clone());
                 self.logo_tex = load_logo_texture(ctx);
                 self.fonts_loaded = true;
             }
             self.applied_dark = Some(want_dark);
+            self.applied_theme_sig = theme_sig;
         }
-        let pal = QbPalette::for_dark(want_dark);
+        if self.branding.show_logo {
+            if let Some(img) = &self.branding.logo_image {
+                let needs_reload = self
+                    .custom_logo_tex
+                    .as_ref()
+                    .map(|(k, _)| *k != img.cache_key)
+                    .unwrap_or(true);
+                if needs_reload {
+                    let ci = ColorImage::from_rgba_unmultiplied(
+                        [img.width_px as usize, img.height_px as usize],
+                        &img.rgba,
+                    );
+                    let tex = ctx.load_texture(
+                        format!("fb-chrome-logo-{}", img.cache_key),
+                        ci,
+                        TextureOptions::LINEAR,
+                    );
+                    self.custom_logo_tex = Some((img.cache_key, tex));
+                }
+            } else {
+                self.custom_logo_tex = None;
+            }
+        } else {
+            self.custom_logo_tex = None;
+        }
 
         for ev in self.updater.poll() {
             match ev {
@@ -544,11 +587,13 @@ impl eframe::App for FossBooksApp {
             .show(ctx, |ui| {
                 let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                 ui.horizontal(|ui| {
-                    if let Some(tex) = &self.logo_tex {
+                    if let Some((_, tex)) = &self.custom_logo_tex {
+                        ui.image((tex.id(), Vec2::new(18.0, 18.0)));
+                    } else if let Some(tex) = &self.logo_tex {
                         ui.image((tex.id(), Vec2::new(18.0, 18.0)));
                     }
                     ui.label(
-                        RichText::new(FOSSBOOKS_BRAND)
+                        RichText::new(self.branding.effective_app_name())
                             .strong()
                             .size(13.0)
                             .color(pal.titlebar_text),
@@ -1134,11 +1179,13 @@ impl eframe::App for FossBooksApp {
                         .show(ui, |ui| {
                             ui.set_min_width(panel_w - 16.0);
                             ui.horizontal(|ui| {
-                                if let Some(tex) = &self.logo_tex {
+                                if let Some((_, tex)) = &self.custom_logo_tex {
+                                    ui.image((tex.id(), Vec2::new(22.0, 22.0)));
+                                } else if let Some(tex) = &self.logo_tex {
                                     ui.image((tex.id(), Vec2::new(22.0, 22.0)));
                                 }
                                 if !self.left_bar_collapsed {
-                                    ui.label(RichText::new(FOSSBOOKS_BRAND).strong().size(13.0).color(pal.navy_text));
+                                    ui.label(RichText::new(self.branding.effective_app_name()).strong().size(13.0).color(pal.navy_text));
                                     ui.label(RichText::new(FOSSBOOKS_VERSION).small().color(pal.navy_text_muted));
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2044,17 +2091,20 @@ impl eframe::App for FossBooksApp {
 
         if self.about_modal_open {
             let mut open = self.about_modal_open;
-            egui::Window::new(format!("About {FOSSBOOKS_BRAND}"))
+            let app_label = self.branding.effective_app_name().to_string();
+            egui::Window::new(format!("About {app_label}"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        if let Some(tex) = &self.logo_tex {
+                        if let Some((_, tex)) = &self.custom_logo_tex {
+                            ui.image((tex.id(), Vec2::new(72.0, 72.0)));
+                        } else if let Some(tex) = &self.logo_tex {
                             ui.image((tex.id(), Vec2::new(72.0, 72.0)));
                         }
                         ui.vertical(|ui| {
-                            ui.heading(format!("FOSSBooks {FOSSBOOKS_VERSION}"));
+                            ui.heading(format!("{app_label} ({FOSSBOOKS_VERSION})"));
                             ui.label("64-bit Rust Accounting & Wholesale Suite");
                             ui.label("Publisher: Falcon Technix");
                             ui.label("Storage: Urðarbrunnr v2 (redb + XChaCha20 + SHA-512)");

@@ -2,6 +2,7 @@ use chrono::Timelike;
 use egui::{
     Color32, CornerRadius, FontId, Margin, Stroke, Style, TextStyle, Visuals,
 };
+use fossbooks_print::FormBranding;
 use serde::{Deserialize, Serialize};
 
 // Legacy light constants kept for compatibility
@@ -331,6 +332,60 @@ impl QbPalette {
             on_accent: Color32::from_rgb(255, 255, 255),
         }
     }
+
+    pub fn for_dark_branded(is_dark: bool, branding: &FormBranding) -> Self {
+        let mut pal = Self::for_dark(is_dark);
+        if !branding.apply_ui_theme {
+            return pal;
+        }
+        fn mix_c32(a: [u8; 3], b: [u8; 3], t: f32) -> Color32 {
+            let t = t.clamp(0.0, 1.0);
+            Color32::from_rgb(
+                ((a[0] as f32) * (1.0 - t) + (b[0] as f32) * t).round() as u8,
+                ((a[1] as f32) * (1.0 - t) + (b[1] as f32) * t).round() as u8,
+                ((a[2] as f32) * (1.0 - t) + (b[2] as f32) * t).round() as u8,
+            )
+        }
+        fn contrast_on(rgb: [u8; 3]) -> Color32 {
+            let luma = (rgb[0] as u16 * 30 + rgb[1] as u16 * 59 + rgb[2] as u16 * 11) / 100;
+            if luma > 160 {
+                Color32::from_rgb(18, 24, 34)
+            } else {
+                Color32::from_rgb(255, 255, 255)
+            }
+        }
+
+        let pri = branding.ui_primary_rgb;
+        let acc = branding.ui_accent_rgb;
+        let side = branding.ui_sidebar_rgb;
+
+        pal.navy_sidebar = mix_c32(side, [12, 16, 22], if is_dark { 0.25 } else { 0.08 });
+        pal.navy_header = mix_c32(side, [8, 11, 16], 0.35);
+        pal.navy_hover = mix_c32(side, pri, 0.48);
+        pal.navy_hover_soft = mix_c32(side, pri, 0.26);
+        pal.titlebar_bg = mix_c32(side, [8, 11, 16], 0.42);
+        pal.titlebar_border = mix_c32(pri, [45, 58, 76], 0.40);
+        pal.titlebar_btn_hover = mix_c32(pri, [55, 70, 92], 0.30);
+
+        if is_dark {
+            pal.domain_title = mix_c32(pri, [220, 236, 252], 0.58);
+            pal.blue_accent = mix_c32(pri, [225, 240, 255], 0.38);
+            pal.green = mix_c32(acc, [235, 248, 224], 0.18);
+            pal.green_dark = Color32::from_rgb(acc[0], acc[1], acc[2]);
+            pal.select_bg = mix_c32(acc, [22, 28, 36], 0.65);
+            pal.hover_ring = mix_c32(pri, [195, 220, 250], 0.45);
+        } else {
+            pal.domain_title = mix_c32(pri, [16, 24, 36], 0.12);
+            pal.blue_accent = Color32::from_rgb(pri[0], pri[1], pri[2]);
+            pal.green = Color32::from_rgb(acc[0], acc[1], acc[2]);
+            pal.green_dark = mix_c32(acc, [14, 24, 18], 0.25);
+            pal.select_bg = mix_c32(acc, [255, 255, 255], 0.76);
+            pal.hover_ring = mix_c32(pri, [255, 255, 255], 0.35);
+            pal.mdi_text = pal.domain_title;
+        }
+        pal.on_accent = contrast_on([pal.green.r(), pal.green.g(), pal.green.b()]);
+        pal
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -366,10 +421,19 @@ pub fn load_windows_ui_fonts(ctx: &egui::Context) {
 pub fn load_windows_ui_fonts(_ctx: &egui::Context) {}
 
 pub fn apply_qb_theme(ctx: &egui::Context, is_dark: bool, load_fonts: bool) {
+    let pal = QbPalette::for_dark(is_dark);
+    apply_qb_theme_with_palette(ctx, is_dark, load_fonts, &pal);
+}
+
+pub fn apply_qb_theme_with_palette(
+    ctx: &egui::Context,
+    is_dark: bool,
+    load_fonts: bool,
+    pal: &QbPalette,
+) {
     if load_fonts {
         load_windows_ui_fonts(ctx);
     }
-    let pal = QbPalette::for_dark(is_dark);
 
     let mut style = Style::default();
     let mut vis = if is_dark { Visuals::dark() } else { Visuals::light() };
