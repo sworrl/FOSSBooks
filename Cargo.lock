@@ -869,6 +869,7 @@ dependencies = [
  "eframe",
  "egui",
  "fossbooks-core",
+ "fossbooks-db",
  "fossbooks-print",
  "fossbooks-proto",
  "fossbooks-ui",
