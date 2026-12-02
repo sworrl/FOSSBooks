@@ -267,8 +267,12 @@ pub fn fetch_feed(feed_url_or_path: &str) -> Result<LauncherFeed, String> {
     let raw = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         let u_esc = trimmed.replace('\'', "''");
         run_hidden_powershell(&format!(
-            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-             $r = Invoke-WebRequest -Uri '{u_esc}' -UseBasicParsing -MaximumRedirection 10 -TimeoutSec 20; $r.Content"
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+             $wc = New-Object System.Net.WebClient; \
+             $wc.Encoding = [System.Text.Encoding]::UTF8; \
+             $wc.Headers.Add('User-Agent', 'FOSSBooks-Updater/27'); \
+             $wc.DownloadString('{u_esc}')"
         ))?
     } else {
         fs::read_to_string(trimmed).map_err(|e| format!("read {trimmed}: {e}"))?
@@ -349,7 +353,9 @@ pub fn download_and_verify_component(
         let d_esc = staged.to_string_lossy().replace('\'', "''");
         run_hidden_powershell(&format!(
             "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-             Invoke-WebRequest -Uri '{s_esc}' -OutFile '{d_esc}' -UseBasicParsing -MaximumRedirection 10 -TimeoutSec 180"
+             $wc = New-Object System.Net.WebClient; \
+             $wc.Headers.Add('User-Agent', 'FOSSBooks-Updater/27'); \
+             $wc.DownloadFile('{s_esc}', '{d_esc}')"
         ))?;
     } else {
         fs::copy(&src, &staged).map_err(|e| format!("copy {src}: {e}"))?;

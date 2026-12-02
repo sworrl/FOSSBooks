@@ -697,8 +697,12 @@ fn is_pid_running(pid: u32) -> bool {
 fn fetch_text_via_powershell(url: &str) -> Result<String, String> {
     let u_esc = url.replace('\'', "''");
     run_hidden_powershell(&format!(
-        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-         $r = Invoke-WebRequest -Uri '{u_esc}' -UseBasicParsing -MaximumRedirection 10 -TimeoutSec 20; $r.Content"
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+         $wc = New-Object System.Net.WebClient; \
+         $wc.Encoding = [System.Text.Encoding]::UTF8; \
+         $wc.Headers.Add('User-Agent', 'FOSSBooks-Updater/27'); \
+         $wc.DownloadString('{u_esc}')"
     ))
 }
 
