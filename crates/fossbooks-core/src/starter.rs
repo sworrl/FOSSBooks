@@ -1,6 +1,81 @@
 use crate::entities::*;
 use crate::money::Money;
 use chrono::{NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CompanyEdition {
+    #[default]
+    ManufacturingWholesale,
+    Contractor,
+    Retail,
+    Nonprofit,
+    ProfessionalServices,
+    Accountant,
+    GeneralBusiness,
+}
+
+impl CompanyEdition {
+    pub const fn all() -> &'static [CompanyEdition] {
+        &[
+            Self::ManufacturingWholesale,
+            Self::Contractor,
+            Self::Retail,
+            Self::Nonprofit,
+            Self::ProfessionalServices,
+            Self::Accountant,
+            Self::GeneralBusiness,
+        ]
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ManufacturingWholesale => "Manufacturing & Wholesale",
+            Self::Contractor => "Contractor / Construction",
+            Self::Retail => "Retail / Point of Sale",
+            Self::Nonprofit => "Nonprofit (501(c)(3))",
+            Self::ProfessionalServices => "Professional Services",
+            Self::Accountant => "Accountant / Bookkeeping",
+            Self::GeneralBusiness => "General Business",
+        }
+    }
+
+    pub const fn tagline(self) -> &'static str {
+        match self {
+            Self::ManufacturingWholesale => "Multi-site inventory, BOM assemblies, wholesale lots, freight, and sales reps.",
+            Self::Contractor => "Job costing, retainage AR/AP, subcontractor tracking, progress billing, and change orders.",
+            Self::Retail => "Storefront POS clearing, cash drawers, taxable merchandise, gift cards, and shrinkage.",
+            Self::Nonprofit => "Restricted vs. unrestricted net assets, grants, pledges, Form 990 classes, and programs.",
+            Self::ProfessionalServices => "Time-and-expense WIP, client retainers, subconsultants, and engagement classes.",
+            Self::Accountant => "Client accounting services (CAS), tax prep, WIP, escrow retainers, and firm divisions.",
+            Self::GeneralBusiness => "Clean GAAP general ledger for product and service SMBs with standard sales tax.",
+        }
+    }
+
+    pub const fn default_taxable(self) -> bool {
+        matches!(self, Self::Retail | Self::GeneralBusiness)
+    }
+
+    pub fn from_str_loose(raw: &str) -> Self {
+        let s = raw.trim().to_ascii_lowercase();
+        if s.contains("contract") || s.contains("construct") || s.contains("trade") {
+            Self::Contractor
+        } else if s.contains("retail") || s.contains("pos") || s.contains("store") {
+            Self::Retail
+        } else if s.contains("nonprofit") || s.contains("non-profit") || s.contains("501") || s.contains("charity") {
+            Self::Nonprofit
+        } else if s.contains("accountant") || s.contains("cpa") || s.contains("bookkeep") {
+            Self::Accountant
+        } else if s.contains("professional") || s.contains("consult") || s.contains("service") {
+            Self::ProfessionalServices
+        } else if s.contains("general") || s.contains("standard") || s.contains("smb") {
+            Self::GeneralBusiness
+        } else {
+            Self::ManufacturingWholesale
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CompanySeed {
@@ -21,6 +96,629 @@ pub struct CompanySeed {
     pub payments: Vec<ReceivePayment>,
     pub purchase_orders: Vec<PurchaseOrder>,
     pub bills: Vec<Bill>,
+}
+
+fn class_entry(id: &str, name: &str) -> Class {
+    Class {
+        list_id: id.into(),
+        name: name.into(),
+        full_name: name.into(),
+        is_active: true,
+    }
+}
+
+fn site_entry(id: &str, name: &str, desc: &str) -> InventorySite {
+    InventorySite {
+        list_id: id.into(),
+        name: name.into(),
+        description: desc.into(),
+        is_active: true,
+    }
+}
+
+fn starter_item(
+    id: &str,
+    name: &str,
+    sku: &str,
+    kind: ItemKind,
+    desc: &str,
+    price_cents: i64,
+    cost_cents: i64,
+    uom: &str,
+    income_acct: &str,
+    cogs_acct: &str,
+    asset_acct: &str,
+    is_taxable: bool,
+) -> Item {
+    Item {
+        list_id: id.into(),
+        edit_sequence: 1,
+        name: name.into(),
+        full_name: name.into(),
+        sku: sku.into(),
+        kind,
+        sales_desc: desc.into(),
+        purchase_desc: desc.into(),
+        sales_price: Money(price_cents),
+        purchase_cost: Money(cost_cents),
+        uom: uom.into(),
+        income_account_id: income_acct.into(),
+        cogs_account_id: cogs_acct.into(),
+        asset_account_id: asset_acct.into(),
+        preferred_vendor_id: None,
+        qty_on_hand_millis: 0,
+        qty_on_sales_order_millis: 0,
+        qty_on_po_millis: 0,
+        reorder_point_millis: 0,
+        site_quantities_millis: BTreeMap::new(),
+        bom: Vec::new(),
+        lot_tracking: false,
+        is_taxable,
+        is_active: true,
+    }
+}
+
+/// Returns a clean zero-balance GAAP Chart of Accounts tailored to the selected edition.
+pub fn coa_for_edition(edition: CompanyEdition) -> Vec<Account> {
+    if edition == CompanyEdition::ManufacturingWholesale {
+        let mut accounts = wholesale_coa_starter();
+        for a in &mut accounts {
+            a.balance = Money::ZERO;
+        }
+        return accounts;
+    }
+
+    match edition {
+        CompanyEdition::Contractor => vec![
+            acct("acct-checking", "10100", "Operating Checking", AccountType::Bank, "Primary contractor operating checking", 0),
+            acct("acct-undeposited", "10500", "Undeposited Funds", AccountType::OtherCurrentAsset, "Customer payments awaiting deposit", 0),
+            acct("acct-ar", "11000", "Accounts Receivable", AccountType::AccountsReceivable, "Progress billings and open invoices", 0),
+            acct("acct-retainage-ar", "13100", "Retainage Receivable", AccountType::OtherCurrentAsset, "Contract retainage held until completion", 0),
+            acct("acct-materials-inv", "12100", "Job Materials Inventory", AccountType::OtherCurrentAsset, "Stocked yard and job materials", 0),
+            acct("acct-equip", "15200", "Construction Equipment", AccountType::FixedAsset, "Vehicles, lifts, and field equipment", 0),
+            acct("acct-ap", "20000", "Accounts Payable", AccountType::AccountsPayable, "Open supplier and subcontractor bills", 0),
+            acct("acct-retainage-ap", "22100", "Retainage Payable", AccountType::OtherCurrentLiability, "Subcontractor retainage held back", 0),
+            acct("acct-overbilling", "24100", "Billings in Excess of Cost", AccountType::OtherCurrentLiability, "Overbilled progress construction contracts", 0),
+            acct("acct-salestax", "25500", "Sales Tax Payable", AccountType::OtherCurrentLiability, "Collected sales and use tax", 0),
+            acct("acct-retained", "32000", "Retained Earnings", AccountType::Equity, "Accumulated company equity", 0),
+            acct("acct-sales", "40100", "Construction Revenue", AccountType::Income, "Prime contract and progress revenue", 0),
+            acct("acct-changeorders", "40200", "Change Order Income", AccountType::Income, "Approved scope change orders", 0),
+            acct("acct-subcontractors", "50100", "Subcontractor Expense", AccountType::CostOfGoodsSold, "Direct trade subcontractor costs", 0),
+            acct("acct-cogs", "50200", "Job Materials Cost", AccountType::CostOfGoodsSold, "Direct project lumber, concrete, and fixtures", 0),
+            acct("acct-equip-rental", "50300", "Equipment Rental", AccountType::CostOfGoodsSold, "Project machinery and crane rentals", 0),
+            acct("acct-field-labor", "62100", "Field Labor and Burden", AccountType::Expense, "Field crew wages and payroll burden", 0),
+            acct("acct-insurance", "64200", "Workers Comp and Liability", AccountType::Expense, "General liability, bonding, and workers comp", 0),
+            acct("acct-utilities", "68600", "Utilities and Shop Yard", AccountType::Expense, "Shop power, fuel, and yard rent", 0),
+        ],
+        CompanyEdition::Retail => vec![
+            acct("acct-checking", "10100", "Operating Checking", AccountType::Bank, "Primary store operating checking", 0),
+            acct("acct-drawer", "10150", "Register Cash Drawer", AccountType::Bank, "POS register till and petty cash", 0),
+            acct("acct-undeposited", "10500", "Merchant Settlement Clearing", AccountType::OtherCurrentAsset, "Card and POS batches awaiting deposit", 0),
+            acct("acct-ar", "11000", "Accounts Receivable", AccountType::AccountsReceivable, "House charge and commercial accounts", 0),
+            acct("acct-inventory", "12100", "Retail Merchandise Inventory", AccountType::OtherCurrentAsset, "Sellable storefront and backroom stock", 0),
+            acct("acct-fixtures", "15100", "Store Fixtures and POS", AccountType::FixedAsset, "Shelving, counters, scanners, and terminals", 0),
+            acct("acct-ap", "20000", "Accounts Payable", AccountType::AccountsPayable, "Vendor invoices for merchandise", 0),
+            acct("acct-giftcards", "23100", "Gift Cards Outstanding", AccountType::OtherCurrentLiability, "Unredeemed store gift certificates", 0),
+            acct("acct-salestax", "25500", "Sales Tax Payable", AccountType::OtherCurrentLiability, "State and local retail sales tax collected", 0),
+            acct("acct-retained", "32000", "Retained Earnings", AccountType::Equity, "Accumulated store equity", 0),
+            acct("acct-sales", "40100", "Retail Merchandise Sales", AccountType::Income, "In-store register and POS sales", 0),
+            acct("acct-online", "40500", "Online and Curbside Sales", AccountType::Income, "Web orders and local pickup sales", 0),
+            acct("acct-returns", "48300", "Returns and Discounts", AccountType::Income, "Customer refunds and promotional markdowns", 0),
+            acct("acct-cogs", "50000", "Merchandise Cost of Goods Sold", AccountType::CostOfGoodsSold, "Landed cost of sold retail goods", 0),
+            acct("acct-merchant", "51800", "Card and POS Processing Fees", AccountType::CostOfGoodsSold, "Debit and credit interchange fees", 0),
+            acct("acct-payroll", "61100", "Store Payroll", AccountType::Expense, "Cashier, floor, and manager wages", 0),
+            acct("acct-rent", "63100", "Store Rent and CAM", AccountType::Expense, "Retail lease and common area maintenance", 0),
+            acct("acct-utilities", "68600", "Utilities and Shrinkage", AccountType::Expense, "Storefront utilities and inventory shrinkage", 0),
+        ],
+        CompanyEdition::Nonprofit => vec![
+            acct("acct-checking", "10100", "Operating Checking", AccountType::Bank, "Unrestricted general operating checking", 0),
+            acct("acct-restricted-cash", "10200", "Restricted Grant Checking", AccountType::Bank, "Donor-restricted grant and endowment cash", 0),
+            acct("acct-ar", "11100", "Pledges and Grants Receivable", AccountType::AccountsReceivable, "Awarded grants and donor pledges due", 0),
+            acct("acct-inventory", "12100", "Program Supplies Inventory", AccountType::OtherCurrentAsset, "Program materials and publications on hand", 0),
+            acct("acct-equip", "15100", "Program Equipment", AccountType::FixedAsset, "Mission equipment and facility assets", 0),
+            acct("acct-ap", "20000", "Accounts Payable", AccountType::AccountsPayable, "Vendor and program partner payables", 0),
+            acct("acct-deferred-grants", "23500", "Deferred Grant Revenue", AccountType::OtherCurrentLiability, "Conditional advance grants not yet earned", 0),
+            acct("acct-salestax", "25500", "Sales Tax Payable", AccountType::OtherCurrentLiability, "Taxable event or bookstore sales tax", 0),
+            acct("acct-retained", "30000", "Unrestricted Net Assets", AccountType::Equity, "Net assets without donor restrictions", 0),
+            acct("acct-restricted-net", "31000", "Donor-Restricted Net Assets", AccountType::Equity, "Net assets with donor time/purpose limits", 0),
+            acct("acct-sales", "41000", "Contributions and Donations", AccountType::Income, "Individual, corporate, and annual fund gifts", 0),
+            acct("acct-grants", "42000", "Foundation and Gov Grants", AccountType::Income, "Private foundation and government grant awards", 0),
+            acct("acct-program-fees", "43000", "Program Service Fees", AccountType::Income, "Earned mission program dues and workshops", 0),
+            acct("acct-fundraising", "44000", "Fundraising Events", AccountType::Income, "Annual gala and campaign receipts", 0),
+            acct("acct-cogs", "51000", "Direct Program Expenses", AccountType::CostOfGoodsSold, "Direct mission delivery grants and supplies", 0),
+            acct("acct-mgmt", "61000", "Management and General", AccountType::Expense, "Administrative oversight, audit, and board", 0),
+            acct("acct-dev", "62000", "Fundraising and Development", AccountType::Expense, "Donor stewardship and campaign expenses", 0),
+            acct("acct-utilities", "68600", "Occupancy and Utilities", AccountType::Expense, "Office rent, power, and telecommunications", 0),
+        ],
+        CompanyEdition::ProfessionalServices => vec![
+            acct("acct-checking", "10100", "Operating Checking", AccountType::Bank, "Primary firm operating checking", 0),
+            acct("acct-trust", "10600", "Client Retainer Trust", AccountType::Bank, "Segregated client retainer holding account", 0),
+            acct("acct-ar", "11000", "Accounts Receivable", AccountType::AccountsReceivable, "Open client engagement invoices", 0),
+            acct("acct-inventory", "12500", "Unbilled Time and Expenses", AccountType::OtherCurrentAsset, "Billable WIP prior to client invoicing", 0),
+            acct("acct-equip", "15200", "Office and Compute Hardware", AccountType::FixedAsset, "Workstations, studio, and office assets", 0),
+            acct("acct-ap", "20000", "Accounts Payable", AccountType::AccountsPayable, "Subconsultant and vendor invoices", 0),
+            acct("acct-retainer-liab", "24500", "Client Retainer Liability", AccountType::OtherCurrentLiability, "Unearned advance client retainers", 0),
+            acct("acct-salestax", "25500", "Sales Tax Payable", AccountType::OtherCurrentLiability, "Applicable service or product tax", 0),
+            acct("acct-retained", "32000", "Retained Earnings", AccountType::Equity, "Partner equity and retained earnings", 0),
+            acct("acct-sales", "40100", "Consulting and Advisory Fees", AccountType::Income, "Hourly and milestone project billings", 0),
+            acct("acct-retainers", "40200", "Retainer and Fixed-Fee Revenue", AccountType::Income, "Monthly recurring advisory retainers", 0),
+            acct("acct-reimb", "40800", "Reimbursed Client Expenses", AccountType::Income, "Pass-through travel and project costs", 0),
+            acct("acct-cogs", "50100", "Outside Subconsultants", AccountType::CostOfGoodsSold, "Specialist contractors billed to engagements", 0),
+            acct("acct-payroll", "61100", "Professional Staff Salaries", AccountType::Expense, "Consultant and principal compensation", 0),
+            acct("acct-software", "63500", "Software and Cloud Stack", AccountType::Expense, "Project management, CAD, and cloud tools", 0),
+            acct("acct-insurance", "64200", "Professional Liability Insurance", AccountType::Expense, "Errors and omissions coverage", 0),
+        ],
+        CompanyEdition::Accountant => vec![
+            acct("acct-checking", "10100", "Operating Checking", AccountType::Bank, "Practice operating checking account", 0),
+            acct("acct-escrow", "10600", "Client Tax Escrow", AccountType::Bank, "Held client tax remittance funds", 0),
+            acct("acct-ar", "11000", "Accounts Receivable", AccountType::AccountsReceivable, "Unpaid client engagement bills", 0),
+            acct("acct-inventory", "12500", "Work in Progress - Tax and CAS", AccountType::OtherCurrentAsset, "Unbilled tax return and monthly CAS work", 0),
+            acct("acct-equip", "15200", "Workstations and Servers", AccountType::FixedAsset, "Firm workstations, scanners, and servers", 0),
+            acct("acct-ap", "20000", "Accounts Payable", AccountType::AccountsPayable, "Practice vendor bills", 0),
+            acct("acct-retainer-liab", "24500", "Client Prepayments", AccountType::OtherCurrentLiability, "Annual tax and CAS client retainers", 0),
+            acct("acct-salestax", "25500", "Sales Tax Payable", AccountType::OtherCurrentLiability, "Jurisdictional tax payable if applicable", 0),
+            acct("acct-retained", "32000", "Partner Capital and Retained", AccountType::Equity, "Practice equity and undistributed income", 0),
+            acct("acct-sales", "40100", "Tax Preparation and Compliance", AccountType::Income, "Individual, corporate, and partnership filings", 0),
+            acct("acct-cas", "40200", "Client Accounting Services (CAS)", AccountType::Income, "Monthly write-up, payroll, and controller work", 0),
+            acct("acct-advisory", "40300", "Audit, Review and Advisory", AccountType::Income, "Attest engagements and tax planning", 0),
+            acct("acct-cogs", "50100", "Tax Research and E-File Portals", AccountType::CostOfGoodsSold, "Per-return e-file and research subscriptions", 0),
+            acct("acct-payroll", "61100", "Staff and CPA Compensation", AccountType::Expense, "Preparer, senior, and manager payroll", 0),
+            acct("acct-software", "63500", "Practice Management Software", AccountType::Expense, "Tax suite, workpaper, and portal hosting", 0),
+            acct("acct-insurance", "64200", "E&O Insurance and CPE", AccountType::Expense, "Malpractice insurance and state board CPE", 0),
+        ],
+        CompanyEdition::GeneralBusiness => vec![
+            acct("acct-checking", "10100", "Operating Checking", AccountType::Bank, "Primary business checking account", 0),
+            acct("acct-undeposited", "10500", "Undeposited Funds", AccountType::OtherCurrentAsset, "Customer payments awaiting bank deposit", 0),
+            acct("acct-ar", "11000", "Accounts Receivable", AccountType::AccountsReceivable, "Unpaid customer invoices", 0),
+            acct("acct-inventory", "12100", "Inventory and Supplies Asset", AccountType::OtherCurrentAsset, "Products and operating stock on hand", 0),
+            acct("acct-equip", "15100", "Furniture and Equipment", AccountType::FixedAsset, "Office and operational fixed assets", 0),
+            acct("acct-ap", "20000", "Accounts Payable", AccountType::AccountsPayable, "Unpaid vendor bills", 0),
+            acct("acct-cc", "21000", "Business Credit Card", AccountType::CreditCard, "Corporate charge card balance", 0),
+            acct("acct-payroll-liab", "24000", "Payroll Liabilities", AccountType::OtherCurrentLiability, "Withheld payroll taxes due", 0),
+            acct("acct-salestax", "25500", "Sales Tax Payable", AccountType::OtherCurrentLiability, "Collected state and local sales tax", 0),
+            acct("acct-retained", "32000", "Retained Earnings", AccountType::Equity, "Accumulated owner equity", 0),
+            acct("acct-sales", "40100", "Product and Service Sales", AccountType::Income, "Gross operating sales revenue", 0),
+            acct("acct-shipping", "48900", "Shipping and Handling Income", AccountType::Income, "Billed freight and delivery fees", 0),
+            acct("acct-cogs", "50000", "Cost of Goods and Materials", AccountType::CostOfGoodsSold, "Direct cost of sold goods and jobs", 0),
+            acct("acct-merchant", "51800", "Bank and Merchant Fees", AccountType::CostOfGoodsSold, "ACH, wire, and card processing fees", 0),
+            acct("acct-payroll", "61100", "Payroll Expenses", AccountType::Expense, "Employee wages and employer taxes", 0),
+            acct("acct-rent", "63100", "Rent and Facilities", AccountType::Expense, "Office or shop lease expense", 0),
+            acct("acct-utilities", "68600", "Utilities and Software", AccountType::Expense, "Power, internet, and business SaaS", 0),
+        ],
+        CompanyEdition::ManufacturingWholesale => unreachable!(),
+    }
+}
+
+/// Returns industry-appropriate Profit & Loss tracking classes for a newly created company.
+pub fn classes_for_edition(edition: CompanyEdition) -> Vec<Class> {
+    match edition {
+        CompanyEdition::ManufacturingWholesale => vec![
+            class_entry("cls-wholesale", "Wholesale Distribution"),
+            class_entry("cls-manufacturing", "Manufacturing"),
+        ],
+        CompanyEdition::Contractor => vec![
+            class_entry("cls-residential", "Residential"),
+            class_entry("cls-commercial", "Commercial"),
+            class_entry("cls-service", "Service & Warranty"),
+        ],
+        CompanyEdition::Retail => vec![
+            class_entry("cls-instore", "In-Store POS"),
+            class_entry("cls-online", "Online & Curbside"),
+        ],
+        CompanyEdition::Nonprofit => vec![
+            class_entry("cls-program", "Program Services"),
+            class_entry("cls-mgmt", "Management & General"),
+            class_entry("cls-fundraising", "Fundraising"),
+        ],
+        CompanyEdition::ProfessionalServices => vec![
+            class_entry("cls-billable", "Client Engagements"),
+            class_entry("cls-internal", "Internal Operations"),
+        ],
+        CompanyEdition::Accountant => vec![
+            class_entry("cls-tax", "Tax Compliance"),
+            class_entry("cls-cas", "CAS & Bookkeeping"),
+            class_entry("cls-advisory", "Audit & Advisory"),
+        ],
+        CompanyEdition::GeneralBusiness => vec![
+            class_entry("cls-ops", "Operations"),
+            class_entry("cls-admin", "Sales & Admin"),
+        ],
+    }
+}
+
+/// Returns starter inventory / work sites suited to the selected edition.
+pub fn sites_for_edition(edition: CompanyEdition) -> Vec<InventorySite> {
+    match edition {
+        CompanyEdition::ManufacturingWholesale => vec![
+            site_entry("site-main", "Main Warehouse", "Primary Urðarbrunnr distribution warehouse"),
+            site_entry("site-prod", "Production Floor", "Raw materials and light assembly bay"),
+        ],
+        CompanyEdition::Contractor => vec![
+            site_entry("site-main", "Main Supply Yard", "Central materials yard and tool crib"),
+            site_entry("site-job", "Active Job Site", "Staged materials assigned to active jobs"),
+        ],
+        CompanyEdition::Retail => vec![
+            site_entry("site-main", "Main Storefront", "Primary sales floor and POS counter"),
+            site_entry("site-backroom", "Backroom Stock", "Overstock and receiving bay"),
+        ],
+        CompanyEdition::Nonprofit => vec![
+            site_entry("site-main", "Main Office", "Primary headquarters and supply closet"),
+        ],
+        CompanyEdition::ProfessionalServices => vec![
+            site_entry("site-main", "Main Studio / Office", "Primary consulting practice office"),
+        ],
+        CompanyEdition::Accountant => vec![
+            site_entry("site-main", "Main Practice Office", "Primary firm office"),
+        ],
+        CompanyEdition::GeneralBusiness => vec![
+            site_entry("site-main", "Main Location", "Primary office and stockroom"),
+        ],
+    }
+}
+
+/// Returns clean zero-QOH starter catalog items linked to the edition's GL accounts.
+pub fn starter_items_for_edition(edition: CompanyEdition) -> Vec<Item> {
+    let taxable = edition.default_taxable();
+    match edition {
+        CompanyEdition::ManufacturingWholesale => vec![
+            starter_item(
+                "item-std-sku",
+                "Standard Wholesale Case",
+                "WHL-100",
+                ItemKind::Inventory,
+                "Finished wholesale case ready for pallet pick",
+                4_500,
+                2_800,
+                "case",
+                "acct-sales",
+                "acct-cogs",
+                "acct-inventory",
+                false,
+            ),
+            starter_item(
+                "item-raw-mat",
+                "Raw Packaging Stock",
+                "RAW-200",
+                ItemKind::Inventory,
+                "Base raw material or packaging component",
+                0,
+                1_200,
+                "lot",
+                "acct-sales",
+                "acct-cogs",
+                "acct-inventory",
+                false,
+            ),
+            starter_item(
+                "item-freight",
+                "Freight and Pallet Delivery",
+                "FRT-10",
+                ItemKind::Service,
+                "Outsourced or fleet delivery charge",
+                12_500,
+                8_500,
+                "load",
+                "acct-sales",
+                "acct-cogs",
+                "",
+                false,
+            ),
+        ],
+        CompanyEdition::Contractor => vec![
+            starter_item(
+                "item-labor-hr",
+                "Field Crew Labor (Hour)",
+                "LBR-100",
+                ItemKind::Service,
+                "Billable field trade labor per hour",
+                9_500,
+                5_500,
+                "hr",
+                "acct-sales",
+                "acct-cogs",
+                "",
+                false,
+            ),
+            starter_item(
+                "item-sub-draw",
+                "Subcontractor Progress Draw",
+                "SUB-200",
+                ItemKind::OtherCharge,
+                "Trade subcontractor progress billing line",
+                100_000,
+                85_000,
+                "draw",
+                "acct-sales",
+                "acct-subcontractors",
+                "",
+                false,
+            ),
+            starter_item(
+                "item-job-mat",
+                "Job Site Material Allowance",
+                "MAT-300",
+                ItemKind::NonInventory,
+                "Direct lumber, hardware, and site fixtures",
+                25_000,
+                18_500,
+                "lot",
+                "acct-sales",
+                "acct-cogs",
+                "",
+                false,
+            ),
+        ],
+        CompanyEdition::Retail => vec![
+            starter_item(
+                "item-ret-sku",
+                "Retail Counter Item",
+                "RET-100",
+                ItemKind::Inventory,
+                "General taxable retail shelf SKU",
+                2_999,
+                1_450,
+                "ea",
+                "acct-sales",
+                "acct-cogs",
+                "acct-inventory",
+                true,
+            ),
+            starter_item(
+                "item-ret-pkg",
+                "Bundled Gift Pack",
+                "RET-200",
+                ItemKind::Inventory,
+                "Packaged storefront gift bundle",
+                5_999,
+                2_900,
+                "box",
+                "acct-sales",
+                "acct-cogs",
+                "acct-inventory",
+                true,
+            ),
+            starter_item(
+                "item-local-del",
+                "Local Courier Delivery",
+                "DEL-10",
+                ItemKind::Service,
+                "Flat-rate local delivery fee",
+                1_500,
+                900,
+                "trip",
+                "acct-online",
+                "acct-cogs",
+                "",
+                false,
+            ),
+        ],
+        CompanyEdition::Nonprofit => vec![
+            starter_item(
+                "item-donation",
+                "Unrestricted Contribution",
+                "GIFT-100",
+                ItemKind::Service,
+                "General donor gift or annual fund pledge",
+                25_000,
+                0,
+                "gift",
+                "acct-sales",
+                "acct-cogs",
+                "",
+                false,
+            ),
+            starter_item(
+                "item-grant-tranche",
+                "Grant Award Drawdown",
+                "GRT-200",
+                ItemKind::Service,
+                "Foundation or agency grant tranche",
+                500_000,
+                0,
+                "award",
+                "acct-grants",
+                "acct-cogs",
+                "",
+                false,
+            ),
+            starter_item(
+                "item-program-reg",
+                "Workshop Registration Fee",
+                "PRG-300",
+                ItemKind::Service,
+                "Mission training or community program seat",
+                4_500,
+                1_500,
+                "seat",
+                "acct-program-fees",
+                "acct-cogs",
+                "",
+                false,
+            ),
+        ],
+        CompanyEdition::ProfessionalServices => vec![
+            starter_item(
+                "item-cons-hr",
+                "Principal Advisory (Hour)",
+                "ADV-100",
+                ItemKind::Service,
+                "Hourly consulting and technical advisory",
+                22_500,
+                0,
+                "hr",
+                "acct-sales",
+                "acct-cogs",
+                "",
+                false,
+            ),
+            starter_item(
+                "item-retainer-mo",
+                "Monthly Advisory Retainer",
+                "RET-200",
+                ItemKind::Service,
+                "Standing monthly client retainer block",
+                350_000,
+                0,
+                "mo",
+                "acct-retainers",
+                "acct-cogs",
+                "",
+                false,
+            ),
+            starter_item(
+                "item-reimb-exp",
+                "Reimbursable Travel / Expense",
+                "EXP-300",
+                ItemKind::OtherCharge,
+                "Client-billable travel and lodging cost",
+                10_000,
+                10_000,
+                "ea",
+                "acct-reimb",
+                "acct-cogs",
+                "",
+                false,
+            ),
+        ],
+        CompanyEdition::Accountant => vec![
+            starter_item(
+                "item-cas-mo",
+                "Monthly Bookkeeping (CAS)",
+                "CAS-100",
+                ItemKind::Service,
+                "Monthly bank recs, AP/AR, and financials",
+                125_000,
+                0,
+                "mo",
+                "acct-cas",
+                "acct-cogs",
+                "",
+                false,
+            ),
+            starter_item(
+                "item-tax-corp",
+                "Business Tax Return (1120S / 1065)",
+                "TAX-200",
+                ItemKind::Service,
+                "Annual corporate or partnership filing",
+                185_000,
+                2_500,
+                "return",
+                "acct-sales",
+                "acct-cogs",
+                "",
+                false,
+            ),
+            starter_item(
+                "item-advisory-hr",
+                "CPA Tax Planning (Hour)",
+                "CPA-300",
+                ItemKind::Service,
+                "Hourly tax strategy and audit support",
+                27_500,
+                0,
+                "hr",
+                "acct-advisory",
+                "acct-cogs",
+                "",
+                false,
+            ),
+        ],
+        CompanyEdition::GeneralBusiness => vec![
+            starter_item(
+                "item-gen-prod",
+                "Standard Product SKU",
+                "GEN-100",
+                ItemKind::Inventory,
+                "Trackable standard product item",
+                5_000,
+                2_500,
+                "ea",
+                "acct-sales",
+                "acct-cogs",
+                "acct-inventory",
+                taxable,
+            ),
+            starter_item(
+                "item-gen-svc",
+                "Standard Service (Hour)",
+                "SVC-200",
+                ItemKind::Service,
+                "Hourly labor or service engagement",
+                12_500,
+                0,
+                "hr",
+                "acct-sales",
+                "acct-cogs",
+                "",
+                false,
+            ),
+            starter_item(
+                "item-gen-ship",
+                "Shipping and Handling",
+                "SHP-10",
+                ItemKind::OtherCharge,
+                "Standard outbound shipping charge",
+                2_500,
+                1_800,
+                "pkg",
+                "acct-shipping",
+                "acct-cogs",
+                "",
+                false,
+            ),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod edition_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn all_seven_editions_produce_valid_coas_and_starters() {
+        let editions = CompanyEdition::all();
+        assert_eq!(editions.len(), 7);
+        for &ed in editions {
+            let coa = coa_for_edition(ed);
+            assert!(coa.len() >= 15, "{:?} COA too small", ed);
+            let ids: HashSet<&str> = coa.iter().map(|a| a.list_id.as_str()).collect();
+            for a in &coa {
+                assert_eq!(a.balance, Money::ZERO, "{:?} account {} should start at zero", ed, a.name);
+            }
+            assert!(!classes_for_edition(ed).is_empty(), "{:?} needs starter classes", ed);
+            assert!(!sites_for_edition(ed).is_empty(), "{:?} needs starter sites", ed);
+            let items = starter_items_for_edition(ed);
+            assert!(items.len() >= 3, "{:?} needs at least 3 starter items", ed);
+            for it in &items {
+                assert!(
+                    ids.contains(it.income_account_id.as_str()),
+                    "{:?} item {} references missing income_account_id {}",
+                    ed,
+                    it.name,
+                    it.income_account_id
+                );
+                assert!(
+                    ids.contains(it.cogs_account_id.as_str()),
+                    "{:?} item {} references missing cogs_account_id {}",
+                    ed,
+                    it.name,
+                    it.cogs_account_id
+                );
+                if !it.asset_account_id.is_empty() {
+                    assert!(
+                        ids.contains(it.asset_account_id.as_str()),
+                        "{:?} item {} references missing asset_account_id {}",
+                        ed,
+                        it.name,
+                        it.asset_account_id
+                    );
+                }
+            }
+            assert_eq!(CompanyEdition::from_str_loose(ed.label()), ed);
+        }
+    }
 }
 
 fn acct(id: &str, num: &str, name: &str, ty: AccountType, desc: &str, bal_cents: i64) -> Account {

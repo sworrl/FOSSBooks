@@ -21,5 +21,6 @@ pub use ledger::{GlLine, JournalPosting};
 pub use money::Money;
 pub use paging::{PageRequest, PageResponse, MAX_PAGE_SIZE};
 pub use reports::*;
+pub use starter::CompanyEdition;
 pub use uom::{UomFamily, UomUnit};
 pub use writeback::*;

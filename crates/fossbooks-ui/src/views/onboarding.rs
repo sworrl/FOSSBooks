@@ -1,12 +1,15 @@
 use crate::client::{AppSnapshot, BackendBridge};
 use crate::theme::QbPalette;
 use egui::{CornerRadius, RichText, Stroke};
-use fossbooks_core::OnboardingRequest;
+use fossbooks_core::starter::{
+    classes_for_edition, coa_for_edition, sites_for_edition, starter_items_for_edition,
+};
+use fossbooks_core::{CompanyEdition, OnboardingRequest};
 use fossbooks_proto::RpcRequest;
 
 pub struct OnboardingState {
     pub company_name: String,
-    pub edition: String,
+    pub selected_edition: CompanyEdition,
     pub data_dir: String,
     pub qb_source_path: String,
     pub server_url: String,
@@ -22,8 +25,8 @@ impl Default for OnboardingState {
                 .unwrap_or_else(|_| "C:\\FOSSBooks\\data".into())
         };
         Self {
-            company_name: "My Wholesale Company".into(),
-            edition: "FOSSBooks 27 Enterprise".into(),
+            company_name: "My Company LLC".into(),
+            selected_edition: CompanyEdition::ManufacturingWholesale,
             data_dir: base_data,
             qb_source_path: String::new(),
             server_url: "http://127.0.0.1:8443".into(),
@@ -172,7 +175,7 @@ pub fn render_onboarding(
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Starts a clean XChaCha20-Poly1305 + SHA-512 hash-chained Urðarbrunnr database with GAAP wholesale Chart of Accounts, DPAPI master key, and zero demo records.",
+                        "Starts a clean XChaCha20-Poly1305 + SHA-512 hash-chained Urðarbrunnr database with an industry Chart of Accounts, DPAPI master key, classes, sites, and starter items.",
                     )
                     .small()
                     .color(pal.text_muted),
@@ -180,8 +183,43 @@ pub fn render_onboarding(
                 ui.add_space(6.0);
                 ui.label("Company Name:");
                 ui.text_edit_singleline(&mut state.company_name);
-                ui.label("Edition / Industry:");
-                ui.text_edit_singleline(&mut state.edition);
+                ui.add_space(4.0);
+                ui.label("QuickBooks / Industry Edition:");
+                egui::ComboBox::from_id_salt("onboarding_edition_combo")
+                    .selected_text(state.selected_edition.label())
+                    .width(ui.available_width().max(180.0))
+                    .show_ui(ui, |ui| {
+                        for &ed in CompanyEdition::all() {
+                            ui.selectable_value(&mut state.selected_edition, ed, ed.label());
+                        }
+                    });
+                ui.add_space(4.0);
+                let ed = state.selected_edition;
+                let preview_coa = coa_for_edition(ed);
+                let preview_classes = classes_for_edition(ed);
+                let preview_sites = sites_for_edition(ed);
+                let preview_items = starter_items_for_edition(ed);
+                egui::Frame::NONE
+                    .fill(pal.form_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.domain_border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(ed.tagline()).small().color(pal.text));
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Seeds: {} GL accounts | {} classes | {} sites | {} starter items",
+                                preview_coa.len(),
+                                preview_classes.len(),
+                                preview_sites.len(),
+                                preview_items.len()
+                            ))
+                            .small()
+                            .color(pal.domain_title),
+                        );
+                    });
+                ui.add_space(4.0);
                 ui.label("Target Urðarbrunnr Data Folder:");
                 ui.text_edit_singleline(&mut state.data_dir);
                 ui.add_space(8.0);
@@ -197,7 +235,7 @@ pub fn render_onboarding(
                     bridge.send(RpcRequest::RunOnboarding {
                         action: OnboardingRequest::CreateFreshCompany {
                             company_name: state.company_name.clone(),
-                            edition: state.edition.clone(),
+                            edition: state.selected_edition.label().to_string(),
                             data_dir: state.data_dir.clone(),
                         },
                     });
@@ -240,4 +278,46 @@ pub fn render_onboarding(
                 );
             });
     });
+
+    ui.add_space(10.0);
+    egui::Frame::NONE
+        .fill(pal.card_bg)
+        .stroke(Stroke::new(1.0_f32, pal.domain_border))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.strong(
+                RichText::new("New User Quick-Start Checklist (Any Industry)")
+                    .color(pal.domain_title),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "1) Pick your industry edition above and click Create Fresh Urðarbrunnr DB (or import a QuickBooks .IIF / QBXML export on the left).",
+                )
+                .small()
+                .color(pal.text),
+            );
+            ui.label(
+                RichText::new(
+                    "2) Review your Chart of Accounts, Classes, Tax Codes, and starter Items under Lists, then add real Customers and Vendors in Centers.",
+                )
+                .small()
+                .color(pal.text),
+            );
+            ui.label(
+                RichText::new(
+                    "3) Set up company employees / Entra / AD accounts in Company -> Users & Collaboration so invoices and orders can be assigned cleanly.",
+                )
+                .small()
+                .color(pal.text),
+            );
+            ui.label(
+                RichText::new(
+                    "4) Open FOSSBooks Launcher in your Windows tray to track release updates from GitHub (sworrl/FOSSBooks).",
+                )
+                .small()
+                .color(pal.text_muted),
+            );
+        });
 }

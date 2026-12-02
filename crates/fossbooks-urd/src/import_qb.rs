@@ -3,10 +3,12 @@ use crate::masterkey::load_or_create_master_key;
 use crate::store::UrdStore;
 use crate::DerivedKeys;
 use chrono::{NaiveDate, Utc};
-use fossbooks_core::starter::{wholesale_coa_starter, CompanySeed};
+use fossbooks_core::starter::{
+    classes_for_edition, coa_for_edition, sites_for_edition, starter_items_for_edition, CompanySeed,
+};
 use fossbooks_core::{
-    Account, AccountType, Address, Class, Customer, Employee, InventorySite, Invoice, Item,
-    ItemKind, LineItem, Money, SalesTaxCode, Terms, TxnHeader, TxnKind, Vendor,
+    Account, AccountType, Address, CompanyEdition, Customer, Employee, Invoice, Item, ItemKind,
+    LineItem, Money, SalesTaxCode, Terms, TxnHeader, TxnKind, Vendor,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -98,44 +100,46 @@ pub fn create_fresh_urd_company(
     let keys = DerivedKeys::from_master(&master)?;
     let store = UrdStore::open(&db_path, keys)?;
 
-    let mut accounts = wholesale_coa_starter();
-    for a in &mut accounts {
-        a.balance = Money::ZERO;
-    }
+    let ed = CompanyEdition::from_str_loose(edition);
+    let accounts = coa_for_edition(ed);
+    let classes = classes_for_edition(ed);
+    let sites = sites_for_edition(ed);
+    let items = starter_items_for_edition(ed);
+
+    let company_label = if company_name.trim().is_empty() {
+        "My Company LLC".to_string()
+    } else {
+        company_name.trim().to_string()
+    };
 
     let seed = CompanySeed {
-        company_name: company_name.trim().to_string(),
-        edition: if edition.trim().is_empty() {
-            "FOSSBooks 27 Wholesale".into()
-        } else {
-            edition.trim().to_string()
-        },
+        company_name: company_label,
+        edition: format!("FOSSBooks 27 ({})", ed.label()),
         accounts: accounts.clone(),
         terms: default_terms(),
         price_levels: Vec::new(),
-        tax_codes: vec![SalesTaxCode {
-            list_id: "tax-non".into(),
-            name: "Non".into(),
-            description: "Non-taxable / wholesale resale".into(),
-            is_taxable: false,
-            rate_bps: 0,
-        }],
-        classes: vec![Class {
-            list_id: "cls-wholesale".into(),
-            name: "Wholesale".into(),
-            full_name: "Wholesale".into(),
-            is_active: true,
-        }],
-        sites: vec![InventorySite {
-            list_id: "site-main".into(),
-            name: "Main Warehouse".into(),
-            description: "Primary Urðarbrunnr warehouse".into(),
-            is_active: true,
-        }],
+        tax_codes: vec![
+            SalesTaxCode {
+                list_id: "tax-non".into(),
+                name: "Non".into(),
+                description: "Non-taxable / Exempt".into(),
+                is_taxable: false,
+                rate_bps: 0,
+            },
+            SalesTaxCode {
+                list_id: "tax-std".into(),
+                name: "Tax".into(),
+                description: "Standard Sales Tax (7.00% default, editable)".into(),
+                is_taxable: true,
+                rate_bps: 700,
+            },
+        ],
+        classes: classes.clone(),
+        sites: sites.clone(),
         customers: Vec::new(),
         vendors: Vec::new(),
         employees: Vec::new(),
-        items: Vec::new(),
+        items: items.clone(),
         sales_orders: Vec::new(),
         invoices: Vec::new(),
         payments: Vec::new(),
@@ -152,8 +156,21 @@ pub fn create_fresh_urd_company(
         audit_entries: chain.entries_checked,
         report: QbImportReport {
             accounts: accounts.len(),
-            source_format: "Fresh Urðarbrunnr v2".into(),
-            notes: vec![format!("Created encrypted redb store with DPAPI-sealed master key in {}", key_dir.display())],
+            items: items.len(),
+            source_format: format!("Fresh Urðarbrunnr v2 ({})", ed.label()),
+            notes: vec![
+                format!(
+                    "Seeded {} GL accounts, {} classes, {} sites, {} starter items",
+                    accounts.len(),
+                    classes.len(),
+                    sites.len(),
+                    items.len()
+                ),
+                format!(
+                    "Created encrypted redb store with DPAPI-sealed master key in {}",
+                    key_dir.display()
+                ),
+            ],
             ..Default::default()
         },
     })
@@ -873,5 +890,34 @@ mod tests {
         assert_eq!(xrep.invoices, 1);
         assert!(store.verify_audit_chain().unwrap().ok);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn creates_fresh_urd_for_all_seven_editions() {
+        let base = std::env::temp_dir().join(format!(
+            "fb_editions_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(2)
+        ));
+        for (idx, ed) in CompanyEdition::all().iter().enumerate() {
+            let dir = base.join(format!("ed_{}", idx));
+            let company = format!("Demo {} Co", ed.label());
+            let summary = create_fresh_urd_company(&dir, &company, ed.label(), "tester").unwrap();
+            assert!(summary.audit_ok, "audit chain failed for {}", ed.label());
+            assert!(summary.report.accounts >= 15);
+            assert!(summary.report.items >= 3);
+            let keys = DerivedKeys::from_master(&load_or_create_master_key(&dir.join("keys")).unwrap()).unwrap();
+            let store = UrdStore::open(Path::new(&summary.db_path), keys).unwrap();
+            let accounts = store.list_accounts().unwrap();
+            let items = store.list_items(fossbooks_core::PageRequest::default()).unwrap().items;
+            let classes = store.list_classes().unwrap();
+            let sites = store.list_sites().unwrap();
+            let tax_codes = store.list_tax_codes().unwrap();
+            assert_eq!(accounts.len(), summary.report.accounts);
+            assert_eq!(items.len(), summary.report.items);
+            assert!(!classes.is_empty());
+            assert!(!sites.is_empty());
+            assert_eq!(tax_codes.len(), 2);
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }
