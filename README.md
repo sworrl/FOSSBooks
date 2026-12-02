@@ -61,6 +61,9 @@ flowchart TD
 
 ## Screenshots
 
+### Per-User Company Startup & Safe `.qbw` Probe
+![FOSSBooks Company Startup & RDS Login](docs/screenshots/company-startup-dark.png)
+
 ### Multi-Edition Onboarding (Fresh Urðarbrunnr or QuickBooks Import)
 ![FOSSBooks Onboarding & Editions](docs/screenshots/onboarding-dark.png)
 

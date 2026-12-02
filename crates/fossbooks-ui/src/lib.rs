@@ -10,3 +10,4 @@ pub use client::{AppSnapshot, BackendBridge, LocalDemoBridge};
 pub use print_preview::{NoopPrintHandle, PrintHandle};
 pub use shell::FossBooksApp;
 pub use updater_ui::{NoopUpdaterHandle, UpdaterHandle};
+pub use views::company_startup::{NoopStartupHandle, StartupHandle};

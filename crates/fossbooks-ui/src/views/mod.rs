@@ -1,6 +1,7 @@
 pub mod banking;
 pub mod bills;
 pub mod chart_of_accounts;
+pub mod company_startup;
 pub mod customer_center;
 pub mod employee_center;
 pub mod form_designer;
@@ -19,6 +20,7 @@ pub mod vendor_center;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenTab {
+    CompanySelect,
     Home,
     CustomerCenter,
     VendorCenter,
@@ -42,6 +44,7 @@ pub enum OpenTab {
 impl OpenTab {
     pub fn title(&self) -> &'static str {
         match self {
+            Self::CompanySelect => "No Company Open",
             Self::Home => "Home",
             Self::CustomerCenter => "Customer Center",
             Self::VendorCenter => "Vendor Center",

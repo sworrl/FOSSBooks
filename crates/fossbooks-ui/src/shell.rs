@@ -10,6 +10,10 @@ use crate::updater_ui::{
 use crate::views::banking::{render_banking, BankingAction, BankingState};
 use crate::views::bills::{render_bills, BillsState};
 use crate::views::chart_of_accounts::{render_chart_of_accounts, ChartOfAccountsState, CoaAction};
+use crate::views::company_startup::{
+    render_company_startup, CompanyStartupAction, CompanyStartupState, NoopStartupHandle,
+    StartupHandle,
+};
 use crate::views::customer_center::{
     render_customer_center, CustomerAction, CustomerCenterState,
 };
@@ -41,7 +45,7 @@ use egui::{
     RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use fossbooks_core::reports::ReportKind;
-use fossbooks_core::{AccountType, WriteMode, FOSSBOOKS_VERSION};
+use fossbooks_core::{AccountType, CompanyFileKind, WriteMode, FOSSBOOKS_VERSION};
 use fossbooks_print::{
     build_check_doc_branded, build_customer_statement_doc_branded, build_invoice_doc_branded,
     build_pick_list_doc_branded, build_purchase_order_doc_branded, build_sales_order_doc_branded,
@@ -62,6 +66,7 @@ pub struct FossBooksApp {
     bridge: Box<dyn BackendBridge>,
     updater: Box<dyn UpdaterHandle>,
     printer: Box<dyn PrintHandle>,
+    startup: Box<dyn StartupHandle>,
     snap: AppSnapshot,
     fonts_loaded: bool,
     applied_dark: Option<bool>,
@@ -107,9 +112,11 @@ pub struct FossBooksApp {
     report_center: ReportCenterState,
     team_chat: TeamChatState,
     form_designer: FormDesignerState,
+    company_startup: CompanyStartupState,
     onboarding: OnboardingState,
     branding: FormBranding,
     branding_from_disk: bool,
+    signed_in_company_user: Option<String>,
 }
 
 impl FossBooksApp {
@@ -140,11 +147,31 @@ impl FossBooksApp {
     }
 
     pub fn with_handles_and_branding(
-        mut bridge: Box<dyn BackendBridge>,
+        bridge: Box<dyn BackendBridge>,
         initial_theme: Option<ThemeMode>,
         updater: Box<dyn UpdaterHandle>,
         printer: Box<dyn PrintHandle>,
         initial_branding: Option<FormBranding>,
+    ) -> Self {
+        Self::with_handles_full(
+            bridge,
+            initial_theme,
+            updater,
+            printer,
+            Box::new(NoopStartupHandle::default()),
+            initial_branding,
+            false,
+        )
+    }
+
+    pub fn with_handles_full(
+        mut bridge: Box<dyn BackendBridge>,
+        initial_theme: Option<ThemeMode>,
+        updater: Box<dyn UpdaterHandle>,
+        printer: Box<dyn PrintHandle>,
+        startup: Box<dyn StartupHandle>,
+        initial_branding: Option<FormBranding>,
+        start_on_company_select: bool,
     ) -> Self {
         let mut snap = AppSnapshot::default();
         snap.transport = bridge.transport_kind();
@@ -157,11 +184,22 @@ impl FossBooksApp {
         let branding = initial_branding.unwrap_or_else(|| {
             FormBranding::default_for_company(&snap.metrics.company_name)
         });
+        let active_tab = if start_on_company_select {
+            OpenTab::CompanySelect
+        } else {
+            OpenTab::Home
+        };
+        let open_tabs = if start_on_company_select {
+            vec![OpenTab::CompanySelect]
+        } else {
+            vec![OpenTab::Home]
+        };
 
         Self {
             bridge,
             updater,
             printer,
+            startup,
             snap,
             fonts_loaded: false,
             applied_dark: None,
@@ -169,8 +207,8 @@ impl FossBooksApp {
             theme_mode,
             logo_tex: None,
             custom_logo_tex: None,
-            open_tabs: vec![OpenTab::Home],
-            active_tab: OpenTab::Home,
+            open_tabs,
+            active_tab,
             find_modal_open: false,
             about_modal_open: false,
             updater_modal_open: false,
@@ -207,9 +245,11 @@ impl FossBooksApp {
             report_center: ReportCenterState::default(),
             team_chat: TeamChatState::default(),
             form_designer: FormDesignerState::default(),
+            company_startup: CompanyStartupState::default(),
             onboarding: OnboardingState::default(),
             branding,
             branding_from_disk,
+            signed_in_company_user: None,
         }
     }
 
@@ -355,6 +395,7 @@ impl FossBooksApp {
 
 fn tab_icon(tab: &OpenTab) -> QbIcon {
     match tab {
+        OpenTab::CompanySelect => QbIcon::NewDoc,
         OpenTab::Home => QbIcon::Home,
         OpenTab::CustomerCenter => QbIcon::Customers,
         OpenTab::VendorCenter => QbIcon::Vendors,
@@ -714,6 +755,15 @@ impl eframe::App for FossBooksApp {
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button("File", |ui| {
+                        if ui.button("Open or Restore Company...").clicked() {
+                            self.open_tab(OpenTab::CompanySelect);
+                            ui.close_menu();
+                        }
+                        if ui.button("Close Company / Switch Company...").clicked() {
+                            self.signed_in_company_user = None;
+                            self.open_tab(OpenTab::CompanySelect);
+                            ui.close_menu();
+                        }
                         if ui.button("Company Onboarding / New Urðarbrunnr DB...").clicked() {
                             self.open_tab(OpenTab::Onboarding);
                             ui.close_menu();
@@ -1264,6 +1314,7 @@ impl eframe::App for FossBooksApp {
                                 (QbIcon::Reports, "Report Center", OpenTab::ReportCenter),
                                 (QbIcon::Print, "Forms & Letterhead", OpenTab::FormDesigner),
                                 (QbIcon::TeamChat, "Team Chat & Handoff", OpenTab::TeamChat),
+                                (QbIcon::NewDoc, "Switch Company / Login", OpenTab::CompanySelect),
                                 (QbIcon::NewDoc, "Onboarding & URD", OpenTab::Onboarding),
                                 (QbIcon::ServerAudit, "DB Server & Audit", OpenTab::ServerAudit),
                             ] {
@@ -1494,6 +1545,33 @@ impl eframe::App for FossBooksApp {
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         egui::ScrollArea::both().show(ui, |ui| match self.active_tab {
+                            OpenTab::CompanySelect => {
+                                match render_company_startup(
+                                    ctx,
+                                    ui,
+                                    &mut self.company_startup,
+                                    self.startup.as_ref(),
+                                    &pal,
+                                ) {
+                                    CompanyStartupAction::OpenedCompany(res) => {
+                                        self.signed_in_company_user = Some(res.signed_in_user.clone());
+                                        self.snap.status_message = res.message.clone();
+                                        if res.kind == CompanyFileKind::QuickBooksQbw {
+                                            self.onboarding.qb_source_path = res.file_path.clone();
+                                        }
+                                        refresh_all(self.bridge.as_mut());
+                                        self.close_tab(&OpenTab::CompanySelect);
+                                        self.open_tab(OpenTab::Home);
+                                    }
+                                    CompanyStartupAction::GoCreateCompany => {
+                                        self.open_tab(OpenTab::Onboarding);
+                                    }
+                                    CompanyStartupAction::GoServerAudit => {
+                                        self.open_tab(OpenTab::ServerAudit);
+                                    }
+                                    CompanyStartupAction::None => {}
+                                }
+                            }
                             OpenTab::Home => {
                                 if let Some(next) = render_home(ui, &mut self.home_state, &self.snap, &pal) {
                                     self.open_tab(next);

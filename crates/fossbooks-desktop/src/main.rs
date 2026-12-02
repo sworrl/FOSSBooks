@@ -1,6 +1,7 @@
 mod directory_sync;
 mod piparr_live;
 mod printer;
+mod startup_host;
 mod updater;
 
 use fossbooks_core::{
@@ -205,6 +206,7 @@ impl ScreenshotHarness {
         ("journal_entry.png", OpenTab::JournalEntry),
         ("report_center.png", OpenTab::ReportCenter),
         ("form_designer.png", OpenTab::FormDesigner),
+        ("company_startup.png", OpenTab::CompanySelect),
         ("onboarding.png", OpenTab::Onboarding),
         ("item_list.png", OpenTab::ItemList),
         ("team_chat.png", OpenTab::TeamChat),
@@ -798,6 +800,8 @@ fn main() -> eframe::Result<()> {
     let initial_branding = discovered_dir.map(|_| discovered_branding);
 
     let initial_theme = theme_override.unwrap_or(ThemeMode::Light);
+    let start_on_company_select =
+        !standalone && !smoke_test && screenshot_dir.is_none() && piparr_url.trim().is_empty();
     let title = format!("FOSSBooks {} - Manufacturing & Wholesale", FOSSBOOKS_VERSION);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)
@@ -817,7 +821,7 @@ fn main() -> eframe::Result<()> {
         "FOSSBooks 27",
         options,
         Box::new(move |_cc| {
-            let app = FossBooksApp::with_handles_and_branding(
+            let app = FossBooksApp::with_handles_full(
                 bridge,
                 theme_override,
                 Box::new(native_updater),
@@ -825,7 +829,9 @@ fn main() -> eframe::Result<()> {
                     save_dir,
                     email_company,
                 )),
+                Box::new(startup_host::NativeStartupHandle),
                 initial_branding,
+                start_on_company_select,
             );
             Ok(Box::new(ScreenshotHarness::new(
                 app,

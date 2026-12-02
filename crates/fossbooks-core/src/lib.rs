@@ -10,6 +10,7 @@ pub mod money;
 pub mod paging;
 pub mod reports;
 pub mod starter;
+pub mod startup;
 pub mod uom;
 pub mod writeback;
 
@@ -22,5 +23,6 @@ pub use money::Money;
 pub use paging::{PageRequest, PageResponse, MAX_PAGE_SIZE};
 pub use reports::*;
 pub use starter::CompanyEdition;
+pub use startup::*;
 pub use uom::{UomFamily, UomUnit};
 pub use writeback::*;
