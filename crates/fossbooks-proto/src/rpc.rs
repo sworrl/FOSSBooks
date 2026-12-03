@@ -154,6 +154,18 @@ pub struct BackupReportDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CondenseReportDto {
+    pub cutoff_date: String,
+    pub invoices_condensed: u64,
+    pub bills_condensed: u64,
+    pub payments_condensed: u64,
+    pub summary_je_ref: String,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub audit_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcEnvelope {
     pub request_id: u64,
     pub actor: String,
@@ -202,6 +214,7 @@ pub enum RpcRequest {
     ListAuditEntries(PageRequest),
     VerifyAuditChain,
     TriggerBackup,
+    CondenseData { cutoff_date: String },
     AcquireLock { record_key: String },
     ReleaseLock { record_key: String },
     SetWriteGuard { read_only: bool },
@@ -285,6 +298,7 @@ pub enum RpcResponse {
     AuditEntries(PageResponse<AuditEntryDto>),
     ChainReport(ChainReportDto),
     BackupReport(BackupReportDto),
+    CondenseReport(CondenseReportDto),
     LockAcquired(RecordLockInfo),
     WriteGuardState { read_only: bool, note: String },
     InvoiceDetail(Invoice),

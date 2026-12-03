@@ -1580,7 +1580,11 @@ impl eframe::App for FossBooksApp {
                                             if self.onboarding.company_name.trim().is_empty() {
                                                 self.onboarding.company_name = res.company_name.clone();
                                             }
-                                            self.open_tab(OpenTab::Onboarding);
+                                            if self.snap.accounts.is_empty() && self.snap.customers.is_empty() {
+                                                self.open_tab(OpenTab::Onboarding);
+                                            } else {
+                                                self.open_tab(OpenTab::Home);
+                                            }
                                         } else {
                                             self.open_tab(OpenTab::Home);
                                         }

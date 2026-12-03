@@ -14,8 +14,8 @@ use fossbooks_urd::import_qb::{
 use fossbooks_proto::rpc::LookupsBundle;
 use fossbooks_proto::{
     encode_frame, AuditEntryDto, BackupReportDto, ChainReportDto, ClientTransportKind,
-    RecordLockInfo, RpcEnvelope, RpcRequest, RpcResponse, SessionInfo, SessionRole,
-    StoreMetricsDto,
+    CondenseReportDto, RecordLockInfo, RpcEnvelope, RpcRequest, RpcResponse, SessionInfo,
+    SessionRole, StoreMetricsDto,
 };
 use fossbooks_urd::UrdStore;
 use std::collections::HashMap;
@@ -326,6 +326,26 @@ fn dispatch_blocking(state: &ServerState, actor: &str, req: RpcRequest) -> RpcRe
                 entity_count: r.entity_count,
                 audit_seq: r.audit_seq,
                 verified_decrypt: r.verified_decrypt,
+            }))
+        }
+        RpcRequest::CondenseData { cutoff_date } => {
+            let dt = chrono::NaiveDate::parse_from_str(cutoff_date.trim(), "%Y-%m-%d").map_err(
+                |_| {
+                    fossbooks_urd::UrdError::NotFound(format!(
+                        "Invalid condense cutoff date '{cutoff_date}' (expected YYYY-MM-DD)"
+                    ))
+                },
+            )?;
+            let r = state.store.condense_before(dt, actor)?;
+            Ok(RpcResponse::CondenseReport(CondenseReportDto {
+                cutoff_date: r.cutoff_date,
+                invoices_condensed: r.invoices_condensed,
+                bills_condensed: r.bills_condensed,
+                payments_condensed: r.payments_condensed,
+                summary_je_ref: r.summary_je_ref,
+                bytes_before: r.bytes_before,
+                bytes_after: r.bytes_after,
+                audit_seq: r.audit_seq,
             }))
         }
         RpcRequest::FetchInvoiceDetail { ref_number, .. } => {

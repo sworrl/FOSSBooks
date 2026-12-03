@@ -212,6 +212,40 @@ pub fn render_server_audit(
                         .color(pal.green_dark),
                     );
                 }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.strong(RichText::new("Condense Data (Archive Prior Closed Transactions)").color(pal.domain_title));
+                let cutoff_id = egui::Id::new("condense_cutoff_date");
+                let mut cutoff: String = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<String>(cutoff_id))
+                    .unwrap_or_else(|| "2025-12-31".to_string());
+                ui.horizontal(|ui| {
+                    ui.label("Remove closed txns before:");
+                    ui.add(egui::TextEdit::singleline(&mut cutoff).desired_width(92.0));
+                    ui.ctx().data_mut(|d| d.insert_temp(cutoff_id, cutoff.clone()));
+                    if ui.button("Condense Data...").clicked() {
+                        bridge.send(RpcRequest::CondenseData {
+                            cutoff_date: cutoff.clone(),
+                        });
+                    }
+                });
+                if let Some(c) = &snap.last_condense {
+                    ui.label(
+                        RichText::new(format!(
+                            "Condensed pre-{}: {} inv, {} bill, {} pmt -> JE {} ({} KB -> {} KB)",
+                            c.cutoff_date,
+                            c.invoices_condensed,
+                            c.bills_condensed,
+                            c.payments_condensed,
+                            c.summary_je_ref,
+                            c.bytes_before / 1024,
+                            c.bytes_after / 1024
+                        ))
+                        .small()
+                        .color(pal.green_dark),
+                    );
+                }
             });
 
         egui::Frame::NONE

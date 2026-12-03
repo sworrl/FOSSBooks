@@ -965,6 +965,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "opensqlany",
  "rand 0.8.8",
  "redb",
  "serde",
@@ -2083,6 +2084,16 @@ name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
+
+[[package]]
+name = "opensqlany"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1941d1210aeb49ddbe3672c8c263ca2886c6a93eeccac646d516e6d3fe146926"
+dependencies = [
+ "crc32fast",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "orbclient"

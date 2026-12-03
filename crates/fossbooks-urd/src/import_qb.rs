@@ -271,48 +271,64 @@ pub fn import_auto_file(
     let mut report = match ext.as_str() {
         "iif" => import_iif_file(&store, source_path, actor)?,
         "xml" | "qbxml" => import_qbxml_file(&store, source_path, actor)?,
-        "qbw" => {
+        "qbw" | "adr" => {
             let mut r = QbImportReport {
-                source_format: "QBW Companion Scan".into(),
+                source_format: "QuickBooks Native SA17 (.qbw)".into(),
                 ..Default::default()
             };
-            if let Some(parent) = source_path.parent() {
-                if let Ok(entries) = fs::read_dir(parent) {
-                    for e in entries.flatten() {
-                        let p = e.path();
-                        let eext = p
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        if eext == "iif" {
-                            let sub = import_iif_file(&store, &p, actor)?;
-                            r.accounts += sub.accounts;
-                            r.customers += sub.customers;
-                            r.vendors += sub.vendors;
-                            r.items += sub.items;
-                            r.employees += sub.employees;
-                        } else if eext == "xml" {
-                            let sub = import_qbxml_file(&store, &p, actor)?;
-                            r.accounts += sub.accounts;
-                            r.customers += sub.customers;
-                            r.vendors += sub.vendors;
-                            r.items += sub.items;
-                            r.invoices += sub.invoices;
+            match crate::qbw_native::extract_qbw_dataset(source_path) {
+                Ok(ds)
+                    if !ds.accounts.is_empty()
+                        || !ds.customers.is_empty()
+                        || !ds.vendors.is_empty()
+                        || !ds.items.is_empty() =>
+                {
+                    r.accounts = ds.accounts.len();
+                    r.customers = ds.customers.len();
+                    r.vendors = ds.vendors.len();
+                    r.items = ds.items.len();
+                    r.employees = ds.employees.len();
+                    r.invoices = ds.invoices.len();
+                    r.notes = ds.notes.clone();
+                    store.save_qbw_dataset_batch(&ds, actor)?;
+                    store.rebuild_projections()?;
+                }
+                Ok(_) | Err(_) => {
+                    r.source_format = "QBW Companion Scan".into();
+                    if let Some(parent) = source_path.parent() {
+                        if let Ok(entries) = fs::read_dir(parent) {
+                            for e in entries.flatten() {
+                                let p = e.path();
+                                let eext = p
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                if eext == "iif" {
+                                    let sub = import_iif_file(&store, &p, actor)?;
+                                    r.accounts += sub.accounts;
+                                    r.customers += sub.customers;
+                                    r.vendors += sub.vendors;
+                                    r.items += sub.items;
+                                    r.employees += sub.employees;
+                                } else if eext == "xml" {
+                                    let sub = import_qbxml_file(&store, &p, actor)?;
+                                    r.accounts += sub.accounts;
+                                    r.customers += sub.customers;
+                                    r.vendors += sub.vendors;
+                                    r.items += sub.items;
+                                    r.invoices += sub.invoices;
+                                }
+                            }
                         }
                     }
+                    if r.total() == 0 {
+                        r.notes.push(
+                            "Could not decode .QBW records natively; export Lists to .IIF/.QBXML into the same folder and re-run Migrate."
+                                .into(),
+                        );
+                    }
                 }
-            }
-            if r.total() == 0 {
-                r.notes.push(
-                    ".QBW uses Intuit's encrypted SQL Anywhere container. In QuickBooks Desktop, click File -> Utilities -> Export -> Lists to IIF Files into the same folder, then re-run Migrate."
-                        .into(),
-                );
-            } else {
-                r.notes.push(format!(
-                    "Imported companion IIF/QBXML exports alongside {}",
-                    source_path.display()
-                ));
             }
             r
         }

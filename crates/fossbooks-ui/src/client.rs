@@ -13,8 +13,9 @@ use fossbooks_core::{
     FOSSBOOKS_VERSION,
 };
 use fossbooks_proto::{
-    AuditEntryDto, BackupReportDto, ChainReportDto, ClientTransportKind, DataSourceEntry,
-    DataSourceOrigin, RpcRequest, RpcResponse, SessionInfo, SessionRole, StoreMetricsDto,
+    AuditEntryDto, BackupReportDto, ChainReportDto, ClientTransportKind, CondenseReportDto,
+    DataSourceEntry, DataSourceOrigin, RpcRequest, RpcResponse, SessionInfo, SessionRole,
+    StoreMetricsDto,
 };
 use std::collections::BTreeMap;
 
@@ -45,6 +46,7 @@ pub struct AppSnapshot {
     pub audit_entries: Vec<AuditEntryDto>,
     pub chain_report: Option<ChainReportDto>,
     pub last_backup: Option<BackupReportDto>,
+    pub last_condense: Option<CondenseReportDto>,
     pub write_guard_read_only: bool,
     pub write_guard_note: String,
     pub live_endpoint: String,
@@ -106,6 +108,7 @@ impl Default for AppSnapshot {
             audit_entries: Vec::new(),
             chain_report: None,
             last_backup: None,
+            last_condense: None,
             write_guard_read_only: true,
             write_guard_note: "Read-Only Vetting Guard active".into(),
             live_endpoint: String::new(),
@@ -290,6 +293,13 @@ pub fn apply_response(snap: &mut AppSnapshot, resp: RpcResponse) {
                 b.bytes_written, b.entity_count
             );
             snap.last_backup = Some(b);
+        }
+        RpcResponse::CondenseReport(c) => {
+            snap.status_message = format!(
+                "Condensed pre-{} ({} inv, {} bill, {} pmt) -> JE {}",
+                c.cutoff_date, c.invoices_condensed, c.bills_condensed, c.payments_condensed, c.summary_je_ref
+            );
+            snap.last_condense = Some(c);
         }
         RpcResponse::LockAcquired(_) => {}
         RpcResponse::WriteGuardState { read_only, note } => {
@@ -647,6 +657,31 @@ impl BackendBridge for LocalDemoBridge {
                 broken_at_seq: None,
                 reason: None,
             }),
+            RpcRequest::CondenseData { cutoff_date } => {
+                if let Ok(dt) = chrono::NaiveDate::parse_from_str(cutoff_date.trim(), "%Y-%m-%d") {
+                    let before = self.seed.invoices.len() + self.bills.len();
+                    self.seed.invoices.retain(|i| i.header.txn_date >= dt || !i.header.is_closed);
+                    self.bills.retain(|b| b.header.txn_date >= dt || !b.header.is_closed);
+                    let after = self.seed.invoices.len() + self.bills.len();
+                    let removed = before.saturating_sub(after) as u64;
+                    self.seq += 1;
+                    RpcResponse::CondenseReport(CondenseReportDto {
+                        cutoff_date,
+                        invoices_condensed: removed,
+                        bills_condensed: 0,
+                        payments_condensed: 0,
+                        summary_je_ref: format!("CONDENSE-DEMO-{}", self.seq),
+                        bytes_before: 0,
+                        bytes_after: 0,
+                        audit_seq: self.audits.len() as u64,
+                    })
+                } else {
+                    RpcResponse::Error {
+                        code: 400,
+                        message: format!("Invalid cutoff date '{cutoff_date}' (use YYYY-MM-DD)"),
+                    }
+                }
+            }
             RpcRequest::SaveCustomer(mut c) => {
                 if c.list_id.is_empty() {
                     c.list_id = format!("cust-demo-{}", self.seed.customers.len() + 1);

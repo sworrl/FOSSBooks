@@ -15,9 +15,10 @@ use fossbooks_urd::import_qb::{
     create_fresh_urd_company, import_auto_file, scan_quickbooks_environment,
 };
 use fossbooks_urd::{
-    current_user_identity, load_current_user_recent_companies, load_or_create_master_key,
-    probe_qbw_file, remove_current_user_recent_company, save_current_user_recent_company,
-    seal_user_password, unseal_user_password, DerivedKeys, UrdStore,
+    current_user_identity, extract_qbw_dataset, load_current_user_recent_companies,
+    load_or_create_master_key, probe_qbw_file, remove_current_user_recent_company,
+    save_current_user_recent_company, seal_user_password, unseal_user_password,
+    verify_qbw_crc_integrity, verify_qbw_user_login, DerivedKeys, QbwExtractedDataset, UrdStore,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -105,11 +106,16 @@ impl StartupHandle for NativeStartupHandle {
         }
 
         let mut company_name = infer_company_label(path_trimmed, kind);
+        let mut qbw_login_note: Option<String> = None;
         let (qbw_probe, edition) = match kind {
             CompanyFileKind::QuickBooksQbw => {
                 let probe = probe_qbw_file(Path::new(path_trimmed))?;
-                let ver = probe.format_version.clone();
-                (Some(probe), ver)
+                let login = verify_qbw_user_login(Path::new(path_trimmed), user, password)?;
+                if !login.company_name.trim().is_empty() {
+                    company_name = login.company_name;
+                }
+                qbw_login_note = Some(login.note);
+                (Some(probe), login.edition)
             }
             CompanyFileKind::UrdFbw => {
                 let (store, _) = open_verified_fbw(Path::new(path_trimmed))?;
@@ -150,12 +156,13 @@ impl StartupHandle for NativeStartupHandle {
         };
         let _ = save_current_user_recent_company(entry);
 
-        let message = match &qbw_probe {
-            Some(p) => format!(
+        let message = match (&qbw_probe, qbw_login_note) {
+            (_, Some(note)) => note,
+            (Some(p), None) => format!(
                 "Signed in as {} on read-only QBW probe ({}, page size {} B, entropy {:.2} bits/B)",
                 user, p.format_version, p.page_size, p.page0_entropy_bits
             ),
-            None => format!("Signed in to '{company_name}' as {user}"),
+            (None, _) => format!("Signed in to '{company_name}' as {user}"),
         };
 
         Ok(CompanyOpenResult {
@@ -347,14 +354,22 @@ impl BackendBridge for EmbeddedUrdBridge {
 
 pub struct QbwReadOnlyBridge {
     open_result: CompanyOpenResult,
+    dataset: QbwExtractedDataset,
+    extract_error: Option<String>,
     queue: Vec<RpcResponse>,
     directory_config: DirectoryConfig,
 }
 
 impl QbwReadOnlyBridge {
     pub fn new(open_result: CompanyOpenResult) -> Self {
+        let (dataset, extract_error) = match extract_qbw_dataset(Path::new(&open_result.file_path)) {
+            Ok(ds) => (ds, None),
+            Err(e) => (QbwExtractedDataset::default(), Some(e)),
+        };
         Self {
             open_result,
+            dataset,
+            extract_error,
             queue: Vec::new(),
             directory_config: DirectoryConfig::default(),
         }
@@ -377,18 +392,25 @@ impl BackendBridge for QbwReadOnlyBridge {
 
     fn send(&mut self, req: RpcRequest) {
         let probe = self.open_result.qbw_probe.as_ref();
-        let file_bytes = probe.map(|p| p.file_size_bytes).unwrap_or(0);
-        let edition = probe
-            .map(|p| p.format_version.clone())
-            .unwrap_or_else(|| "QuickBooks (.qbw) Read-Only".into());
+        let file_bytes = self
+            .dataset
+            .file_size_bytes
+            .max(probe.map(|p| p.file_size_bytes).unwrap_or(0));
+        let edition = if !self.dataset.edition.is_empty() {
+            self.dataset.edition.clone()
+        } else {
+            probe
+                .map(|p| p.format_version.clone())
+                .unwrap_or_else(|| "QuickBooks (.qbw) Read-Only".into())
+        };
         let ro_note = format!(
-            "Read-Only .qbw Vetting Mode ({}): 0 bytes written to '{}'",
+            "Read-Only Native SA17 .qbw ({}): 0 bytes written to '{}'",
             edition, self.open_result.file_path
         );
 
         let resp = match req {
             RpcRequest::Ping => RpcResponse::Pong {
-                server_version: format!("readonly-qbw-probe/{}", fossbooks_core::FOSSBOOKS_VERSION),
+                server_version: format!("native-sa17-qbw/{}", fossbooks_core::FOSSBOOKS_VERSION),
             },
             RpcRequest::GetMetrics => {
                 self.queue.push(RpcResponse::WriteModeState {
@@ -399,15 +421,22 @@ impl BackendBridge for QbwReadOnlyBridge {
                     read_only: true,
                     note: ro_note,
                 });
-                let entries: Vec<DataSourceEntry> = match probe {
+                let mut entries: Vec<DataSourceEntry> = match probe {
                     Some(p) => {
                         let mut rows = vec![DataSourceEntry {
-                            entity: "QBW Container Header".into(),
+                            entity: "QBW SA17 Native Store".into(),
                             endpoint: p.connection_string_preview.clone(),
                             origin: DataSourceOrigin::QbLiveFile,
-                            row_count: p.page_size as u64,
-                            freshness: format!("Read-Only ({:.2} bits/B page-0)", p.page0_entropy_bits),
-                            notes: p.notes.join(" | "),
+                            row_count: self.dataset.table_count as u64,
+                            freshness: format!(
+                                "Read-Only ({} roots / {:.2} bits/B)",
+                                self.dataset.resolved_root_count, p.page0_entropy_bits
+                            ),
+                            notes: if let Some(err) = &self.extract_error {
+                                format!("Native extract warning: {err}")
+                            } else {
+                                self.dataset.notes.join(" | ")
+                            },
                         }];
                         if p.has_nd {
                             rows.push(DataSourceEntry {
@@ -423,77 +452,178 @@ impl BackendBridge for QbwReadOnlyBridge {
                     }
                     None => Vec::new(),
                 };
+                if self.dataset.accounts.len() + self.dataset.customers.len() > 0 {
+                    entries.push(DataSourceEntry {
+                        entity: "Native SA17 Entities".into(),
+                        endpoint: "opensqlany://btree-direct".into(),
+                        origin: DataSourceOrigin::QbLiveFile,
+                        row_count: (self.dataset.accounts.len()
+                            + self.dataset.customers.len()
+                            + self.dataset.vendors.len()
+                            + self.dataset.items.len()) as u64,
+                        freshness: "Live Read-Only Decode".into(),
+                        notes: format!(
+                            "Accts {}, Custs {}, Vends {}, Items {}, Terms {}, Invoices {}",
+                            self.dataset.accounts.len(),
+                            self.dataset.customers.len(),
+                            self.dataset.vendors.len(),
+                            self.dataset.items.len(),
+                            self.dataset.terms.len(),
+                            self.dataset.invoices.len()
+                        ),
+                    });
+                }
                 self.queue.push(RpcResponse::DataProvenance {
                     summary: format!(
-                        "Read-Only QBW Probe: {} ({} bytes)",
-                        self.open_result.company_name, file_bytes
+                        "Native Read-Only .QBW: {} ({} MB)",
+                        self.open_result.company_name,
+                        file_bytes / (1024 * 1024)
                     ),
                     entries,
                 });
+                let mut counts = BTreeMap::new();
+                counts.insert("accounts".into(), self.dataset.accounts.len() as u64);
+                counts.insert("customers".into(), self.dataset.customers.len() as u64);
+                counts.insert("vendors".into(), self.dataset.vendors.len() as u64);
+                counts.insert("items".into(), self.dataset.items.len() as u64);
+                counts.insert("terms".into(), self.dataset.terms.len() as u64);
+                counts.insert("invoices".into(), self.dataset.invoices.len() as u64);
+                counts.insert("users".into(), self.dataset.user_count_in_file as u64);
                 self.queue.push(RpcResponse::LiveUrdStats {
                     company_file: self.open_result.file_path.clone(),
-                    endpoint: "readonly://qbw-probe".into(),
-                    entity_counts: BTreeMap::new(),
+                    endpoint: "native-qbw://sa17-direct".into(),
+                    entity_counts: counts,
                 });
                 RpcResponse::Metrics(StoreMetricsDto {
                     company_name: self.open_result.company_name.clone(),
                     edition,
-                    account_count: 0,
-                    customer_count: 0,
-                    vendor_count: 0,
-                    item_count: 0,
-                    invoice_count: 0,
+                    account_count: self.dataset.accounts.len() as u64,
+                    customer_count: self.dataset.customers.len() as u64,
+                    vendor_count: self.dataset.vendors.len() as u64,
+                    item_count: self.dataset.items.len() as u64,
+                    invoice_count: self.dataset.invoices.len() as u64,
                     sales_order_count: 0,
                     purchase_order_count: 0,
                     journal_seq: 0,
-                    audit_seq: 0,
+                    audit_seq: self.dataset.table_count as u64,
                     file_bytes,
                 })
             }
-            RpcRequest::ListAccounts => RpcResponse::Accounts(Vec::new()),
-            RpcRequest::ListCustomers(_) => RpcResponse::Customers(Self::empty_page()),
-            RpcRequest::ListVendors(_) => RpcResponse::Vendors(Self::empty_page()),
-            RpcRequest::ListItems(_) => RpcResponse::Items(Self::empty_page()),
-            RpcRequest::ListInvoices(_) => RpcResponse::Invoices(Self::empty_page()),
+            RpcRequest::ListAccounts => RpcResponse::Accounts(self.dataset.accounts.clone()),
+            RpcRequest::ListCustomers(p) => {
+                RpcResponse::Customers(PageResponse::paginate(self.dataset.customers.clone(), p))
+            }
+            RpcRequest::ListVendors(p) => {
+                RpcResponse::Vendors(PageResponse::paginate(self.dataset.vendors.clone(), p))
+            }
+            RpcRequest::ListItems(p) => {
+                RpcResponse::Items(PageResponse::paginate(self.dataset.items.clone(), p))
+            }
+            RpcRequest::ListInvoices(p) => {
+                RpcResponse::Invoices(PageResponse::paginate(self.dataset.invoices.clone(), p))
+            }
+            RpcRequest::FetchInvoiceDetail { ref_number, txn_id } => {
+                if let Some(inv) = self.dataset.invoices.iter().find(|i| {
+                    i.header.ref_number == ref_number
+                        || txn_id.as_deref() == Some(i.header.txn_id.as_str())
+                }) {
+                    RpcResponse::InvoiceDetail(inv.clone())
+                } else {
+                    RpcResponse::Error {
+                        code: 404,
+                        message: format!("Invoice #{ref_number} not found in sampled .qbw headers"),
+                    }
+                }
+            }
             RpcRequest::ListSalesOrders(_) => RpcResponse::SalesOrders(Self::empty_page()),
             RpcRequest::ListPurchaseOrders(_) => RpcResponse::PurchaseOrders(Self::empty_page()),
             RpcRequest::ListBills(_) => RpcResponse::Bills(Self::empty_page()),
             RpcRequest::ListLookups => RpcResponse::Lookups(LookupsBundle {
-                terms: Vec::new(),
+                terms: self.dataset.terms.clone(),
                 price_levels: Vec::new(),
                 tax_codes: Vec::new(),
                 classes: Vec::new(),
                 sites: Vec::new(),
-                employees: Vec::new(),
+                employees: self.dataset.employees.clone(),
             }),
-            RpcRequest::GetCustomerTxns { .. } => RpcResponse::CustomerTxns(Vec::new()),
+            RpcRequest::GetCustomerTxns { customer_id } => {
+                let matching: Vec<_> = self
+                    .dataset
+                    .invoices
+                    .iter()
+                    .filter(|i| i.header.entity_id == customer_id)
+                    .map(|inv| fossbooks_core::TxnSummary {
+                        txn_id: inv.header.txn_id.clone(),
+                        kind: fossbooks_core::TxnKind::Invoice,
+                        ref_number: inv.header.ref_number.clone(),
+                        txn_date: inv.header.txn_date,
+                        entity_id: inv.header.entity_id.clone(),
+                        entity_name: inv.header.entity_name.clone(),
+                        account_name: "Accounts Receivable".into(),
+                        amount: inv.total,
+                        open_balance: inv.balance_remaining,
+                        memo: inv.header.memo.clone(),
+                        sales_rep: inv.header.sales_rep.clone(),
+                        terms_name: inv.header.terms_name.clone(),
+                        due_date: inv.header.due_date,
+                    })
+                    .collect();
+                RpcResponse::CustomerTxns(matching)
+            }
             RpcRequest::GetAccountRegister { account_id } => RpcResponse::AccountRegister {
                 account_id,
                 entries: Vec::new(),
             },
             RpcRequest::ListAuditEntries(_) => RpcResponse::AuditEntries(Self::empty_page()),
-            RpcRequest::VerifyAuditChain => RpcResponse::ChainReport(ChainReportDto {
-                ok: true,
-                entries_checked: 0,
-                tail_seq: 0,
-                tail_hash: "readonly-qbw".into(),
-                broken_at_seq: None,
-                reason: Some(
-                    "Read-only QuickBooks (.qbw) session: convert/import to .fbw in Onboarding for hash-chained ledger.".into(),
-                ),
-            }),
-            RpcRequest::ListSessions => RpcResponse::Sessions(Vec::new()),
+            RpcRequest::VerifyAuditChain => {
+                match verify_qbw_crc_integrity(Path::new(&self.open_result.file_path), Some(512)) {
+                    Ok((checked, failures)) => RpcResponse::ChainReport(ChainReportDto {
+                        ok: failures == 0 && checked > 0,
+                        entries_checked: checked,
+                        tail_seq: checked,
+                        tail_hash: format!("sa17-crc32-checked:{checked}"),
+                        broken_at_seq: if failures > 0 { Some(failures) } else { None },
+                        reason: Some(if failures == 0 {
+                            format!("Verified {checked} SQL Anywhere 17 page CRCs (0 corrupt pages). Convert to .fbw in Onboarding for SHA-512 write audit chain.")
+                        } else {
+                            format!("Detected {failures} page CRC failures across {checked} checked pages")
+                        }),
+                    }),
+                    Err(e) => RpcResponse::ChainReport(ChainReportDto {
+                        ok: false,
+                        entries_checked: 0,
+                        tail_seq: 0,
+                        tail_hash: "error".into(),
+                        broken_at_seq: None,
+                        reason: Some(e),
+                    }),
+                }
+            }
+            RpcRequest::ListSessions => RpcResponse::Sessions(vec![fossbooks_proto::SessionInfo {
+                session_id: "native-qbw-ro".into(),
+                username: self.open_result.signed_in_user.clone(),
+                workstation: "LOCAL".into(),
+                transport: ClientTransportKind::RdsNamedPipe,
+                active_view: "Read-Only QBW".into(),
+                last_seen: Utc::now(),
+                role: fossbooks_proto::SessionRole::FossBooksReadOnlyViewer,
+                source_detail: format!("Native SA17 Reader ({})", self.open_result.file_path),
+            }]),
             RpcRequest::ListChatMessages => RpcResponse::ChatMessages(Vec::new()),
             RpcRequest::ListDirectoryUsers | RpcRequest::SyncDirectory { .. } => {
+                let count = self.dataset.directory_users.len();
                 RpcResponse::DirectoryUsers {
-                    users: Vec::new(),
+                    users: self.dataset.directory_users.clone(),
                     status: DirectorySyncStatus {
                         last_sync_at: Some(Utc::now()),
-                        qb_count: 0,
+                        qb_count: self.dataset.user_count_in_file.max(count),
                         ad_count: 0,
                         entra_count: 0,
-                        merged_count: 0,
-                        note: "Read-only .qbw mode: connect ODBC/QuickBooks host or import .IIF/.QBXML to populate users.".into(),
+                        merged_count: count,
+                        note: format!(
+                            "Extracted {count} QuickBooks usernames directly from SA17 (.qbw UserCount={}).",
+                            self.dataset.user_count_in_file
+                        ),
                     },
                 }
             }
@@ -605,6 +735,17 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
     println!("=== FOSSBooks Full Open-File Self-Test ===");
     println!("Path: {path} | Kind: {kind:?}");
 
+    if kind == CompanyFileKind::QuickBooksQbw {
+        if handle
+            .open_and_authenticate(path, kind, "nonexistent_user_xyz", "", false, false)
+            .is_ok()
+        {
+            eprintln!("[FAIL] Expected unknown user 'nonexistent_user_xyz' to be rejected on .qbw");
+            return Some(1);
+        }
+        println!("[PASS] User Auth Guard | Rejected unknown username on .qbw");
+    }
+
     let open_res = match handle.open_and_authenticate(path, kind, "Admin", "", false, false) {
         Ok(r) => r,
         Err(e) => {
@@ -637,6 +778,11 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
     bridge.send(RpcRequest::Ping);
     bridge.send(RpcRequest::GetMetrics);
     bridge.send(RpcRequest::ListAccounts);
+    bridge.send(RpcRequest::ListCustomers(fossbooks_core::PageRequest { offset: 0, limit: 2500 }));
+    bridge.send(RpcRequest::ListVendors(fossbooks_core::PageRequest { offset: 0, limit: 1500 }));
+    bridge.send(RpcRequest::ListItems(fossbooks_core::PageRequest { offset: 0, limit: 1500 }));
+    bridge.send(RpcRequest::ListLookups);
+    bridge.send(RpcRequest::ListDirectoryUsers);
     bridge.send(RpcRequest::VerifyAuditChain);
     if kind == CompanyFileKind::QuickBooksQbw {
         // Verify read-only write guard rejects mutation/write RPCs on .qbw cleanly
@@ -646,6 +792,11 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
     let mut got_pong = false;
     let mut metrics: Option<StoreMetricsDto> = None;
     let mut accounts_len: Option<usize> = None;
+    let mut custs_len: Option<usize> = None;
+    let mut vends_len: Option<usize> = None;
+    let mut items_len: Option<usize> = None;
+    let mut terms_len: Option<usize> = None;
+    let mut users_len: Option<usize> = None;
     let mut chain_ok: Option<bool> = None;
     let mut write_mode: Option<WriteMode> = None;
     let mut provenance: Option<String> = None;
@@ -658,6 +809,11 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
                 RpcResponse::Pong { .. } => got_pong = true,
                 RpcResponse::Metrics(m) => metrics = Some(m),
                 RpcResponse::Accounts(a) => accounts_len = Some(a.len()),
+                RpcResponse::Customers(p) => custs_len = Some(p.total),
+                RpcResponse::Vendors(p) => vends_len = Some(p.total),
+                RpcResponse::Items(p) => items_len = Some(p.total),
+                RpcResponse::Lookups(l) => terms_len = Some(l.terms.len()),
+                RpcResponse::DirectoryUsers { users, .. } => users_len = Some(users.len()),
                 RpcResponse::ChainReport(c) => chain_ok = Some(c.ok),
                 RpcResponse::WriteModeState { mode, .. } => write_mode = Some(mode),
                 RpcResponse::DataProvenance { summary, .. } => provenance = Some(summary),
@@ -669,7 +825,15 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
                 _ => {}
             }
         }
-        let done_basic = got_pong && metrics.is_some() && accounts_len.is_some() && chain_ok.is_some();
+        let done_basic = got_pong
+            && metrics.is_some()
+            && accounts_len.is_some()
+            && custs_len.is_some()
+            && vends_len.is_some()
+            && items_len.is_some()
+            && terms_len.is_some()
+            && users_len.is_some()
+            && chain_ok.is_some();
         let done_qbw = kind != CompanyFileKind::QuickBooksQbw || ro_blocked;
         if done_basic && done_qbw {
             break;
@@ -685,6 +849,11 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
         eprintln!("[FAIL] Timed out waiting for ListAccounts");
         return Some(1);
     };
+    let custs = custs_len.unwrap_or(0);
+    let vends = vends_len.unwrap_or(0);
+    let items = items_len.unwrap_or(0);
+    let terms = terms_len.unwrap_or(0);
+    let users = users_len.unwrap_or(0);
     let Some(cok) = chain_ok else {
         eprintln!("[FAIL] Timed out waiting for VerifyAuditChain");
         return Some(1);
@@ -694,14 +863,25 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
         eprintln!("[FAIL] .fbw store expected non-empty COA and valid audit chain (accts={accts}, chain_ok={cok})");
         return Some(1);
     }
-    if kind == CompanyFileKind::QuickBooksQbw && (!ro_blocked || accts != 0 || write_mode != Some(WriteMode::ReadOnlyVetting)) {
-        eprintln!("[FAIL] .qbw store expected read-only vetting guard + 0 fake accounts (ro_blocked={ro_blocked}, accts={accts}, mode={write_mode:?})");
+    if kind == CompanyFileKind::QuickBooksQbw
+        && (!ro_blocked
+            || accts == 0
+            || custs == 0
+            || vends == 0
+            || terms == 0
+            || users == 0
+            || !cok
+            || write_mode != Some(WriteMode::ReadOnlyVetting))
+    {
+        eprintln!(
+            "[FAIL] .qbw native extraction incomplete (ro_blocked={ro_blocked}, accts={accts}, custs={custs}, vends={vends}, items={items}, terms={terms}, users={users}, crc_ok={cok}, mode={write_mode:?})"
+        );
         return Some(1);
     }
 
     println!(
-        "[PASS] Bridge Metrics  | Company='{}' | Edition='{}' | Accounts={} | AuditOK={}",
-        m.company_name, m.edition, accts, cok
+        "[PASS] Bridge Metrics  | Company='{}' | Edition='{}' | Accounts={} | Customers={} | Vendors={} | Items={} | Terms={} | Users={} | IntegrityOK={}",
+        m.company_name, m.edition, accts, custs, vends, items, terms, users, cok
     );
     println!(
         "[PASS] Provenance/Mode | Mode={:?} | Source={}",

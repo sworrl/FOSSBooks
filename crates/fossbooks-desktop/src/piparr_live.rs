@@ -1795,6 +1795,34 @@ impl LiveWorker {
                     Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
                 }
             }
+            RpcRequest::CondenseData { cutoff_date } => {
+                if self.write_mode == WriteMode::ReadOnlyVetting {
+                    return vec![self.blocked_write_error("CondenseData")];
+                }
+                let Ok(dt) = chrono::NaiveDate::parse_from_str(cutoff_date.trim(), "%Y-%m-%d") else {
+                    return vec![RpcResponse::Error {
+                        code: 400,
+                        message: format!("Invalid condense cutoff date '{cutoff_date}' (expected YYYY-MM-DD)"),
+                    }];
+                };
+                let actor = self.actor.clone();
+                match self
+                    .ensure_urd_store()
+                    .and_then(|s| s.condense_before(dt, &actor).map_err(|e| e.to_string()))
+                {
+                    Ok(rep) => vec![RpcResponse::CondenseReport(fossbooks_proto::CondenseReportDto {
+                        cutoff_date: rep.cutoff_date,
+                        invoices_condensed: rep.invoices_condensed,
+                        bills_condensed: rep.bills_condensed,
+                        payments_condensed: rep.payments_condensed,
+                        summary_je_ref: rep.summary_je_ref,
+                        bytes_before: rep.bytes_before,
+                        bytes_after: rep.bytes_after,
+                        audit_seq: rep.audit_seq,
+                    })],
+                    Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
+                }
+            }
         }
     }
 
