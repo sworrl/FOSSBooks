@@ -1,7 +1,7 @@
 use chrono::{NaiveDate, Utc};
 use fossbooks_core::{
-    Account, AccountType, Address, Customer, DirectoryUser, Employee, IdentitySource, Invoice,
-    Item, ItemKind, Money, Terms, TxnHeader, TxnKind, Vendor,
+    Account, AccountType, Address, Bill, Class, Customer, DirectoryUser, Employee, IdentitySource,
+    Invoice, Item, ItemKind, Money, PurchaseOrder, SalesOrder, Terms, TxnHeader, TxnKind, Vendor,
 };
 use opensqlany::{ApModel, Page, PageStore, PageType, ReadOptions as SaReadOptions, SlottedPage};
 use serde::{Deserialize, Serialize};
@@ -53,12 +53,7 @@ impl QbwCatalogSummary {
 
     pub fn root_for_table(&self, name: &str) -> Option<(u32, u32)> {
         let t = self.find_table(name)?;
-        if let Some(oid) = t.object_id {
-            if let Some(&root) = self.table_roots.get(&oid) {
-                return Some(root);
-            }
-        }
-        self.table_roots.get(&t.table_id).copied()
+        t.object_id.and_then(|oid| self.table_roots.get(&oid).copied())
     }
 }
 
@@ -94,8 +89,12 @@ pub struct QbwExtractedDataset {
     pub vendors: Vec<Vendor>,
     pub items: Vec<Item>,
     pub terms: Vec<Terms>,
+    pub classes: Vec<Class>,
     pub employees: Vec<Employee>,
     pub invoices: Vec<Invoice>,
+    pub bills: Vec<Bill>,
+    pub purchase_orders: Vec<PurchaseOrder>,
+    pub sales_orders: Vec<SalesOrder>,
     pub directory_users: Vec<DirectoryUser>,
     pub notes: Vec<String>,
 }
@@ -115,27 +114,42 @@ impl FastQbwStore {
         Ok(Self { store, model })
     }
 
-    pub fn decode_page_body(&self, page_no: u64) -> Result<Vec<u8>, String> {
+    pub fn decode_page_bytes(&self, page_no: u64) -> Result<[u8; 4096], String> {
         let page = self
             .store
             .page(page_no)
             .map_err(|e| format!("read page {page_no}: {e}"))?;
+        let mut out = [0u8; 4096];
         if page.is_unallocated() {
-            return Ok(page.bytes()[..PAGE_DATA_END].to_vec());
+            out.copy_from_slice(page.bytes());
+            return Ok(out);
         }
         let dec = self
             .model
             .deobfuscate(&self.store, page_no, &SaReadOptions::lenient())
             .map_err(|e| format!("deobfuscate page {page_no}: {e}"))?;
-        Ok(dec.bytes()[..PAGE_DATA_END].to_vec())
+        out.copy_from_slice(dec.bytes());
+        // Fix opensqlany Histogram-shifted sparse pages where the zero-word prelude decodes to a non-zero constant byte.
+        if dec.confidence() == opensqlany::Confidence::Unverified
+            && out[0] != 0
+            && out[..12].iter().all(|&b| b == out[0])
+        {
+            let shift = out[0];
+            for b in &mut out[..PAGE_DATA_END] {
+                *b = b.wrapping_sub(shift);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn decode_page_body(&self, page_no: u64) -> Result<Vec<u8>, String> {
+        let bytes = self.decode_page_bytes(page_no)?;
+        Ok(bytes[..PAGE_DATA_END].to_vec())
     }
 
     pub fn read_slotted_rows(&self, page_no: u64) -> Result<Vec<Vec<u8>>, String> {
-        let dec = self
-            .model
-            .deobfuscate(&self.store, page_no, &SaReadOptions::lenient())
-            .map_err(|e| format!("deobfuscate page {page_no}: {e}"))?;
-        let page = Page::from_bytes(page_no, dec.bytes())
+        let bytes = self.decode_page_bytes(page_no)?;
+        let page = Page::from_bytes(page_no, &bytes)
             .map_err(|e| format!("page wrapper {page_no}: {e}"))?;
         let slotted = SlottedPage::parse(page, &SaReadOptions::lenient())
             .map_err(|e| format!("slotted parse page {page_no}: {e}"))?;
@@ -153,6 +167,7 @@ impl FastQbwStore {
         let mut cols_seen: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut columns_by_owner: BTreeMap<u32, Vec<QbwColumnInfo>> = BTreeMap::new();
         let mut table_roots: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+        let mut primary_idx_names: BTreeMap<u32, (u32, String, u64)> = BTreeMap::new();
 
         for pn in 1..limit {
             let Ok(page) = self.store.page(pn) else {
@@ -170,7 +185,7 @@ impl FastQbwStore {
 
             let has_tab_prefix = body.windows(4).any(|w| w == SYSTABLE_PREFIX);
             let has_col_tag = body.windows(8).any(|w| w == SYSCOLUMN_TAG);
-            let has_phys_tag = body.windows(3).any(|w| w == [0x00, 0x00, 0xC0]);
+            let has_phys_tag = body.windows(3).any(|w| w == [0x00, 0x00, 0xC0] || w == [0x00, 0x00, 0x80]);
 
             if has_tab_prefix {
                 for entry in scan_systable_rows(body, pn) {
@@ -178,8 +193,15 @@ impl FastQbwStore {
                 }
             }
             if has_phys_tag {
-                for (tid, root_pg, row_cnt) in scan_sysphysidx_body(body, total as u32) {
-                    table_roots.entry(tid).or_insert((root_pg, row_cnt));
+                for (tid, root_pg, row_cnt, is_c0) in scan_sysphysidx_body(body, total as u32) {
+                    if is_c0 {
+                        table_roots.insert(tid, (root_pg, row_cnt));
+                    } else {
+                        table_roots.entry(tid).or_insert((root_pg, row_cnt));
+                    }
+                }
+                for (oid, tid, tname) in scan_isysidx_primary_names(body) {
+                    primary_idx_names.entry(oid).or_insert((tid, tname, pn));
                 }
             }
             if has_col_tag {
@@ -197,6 +219,28 @@ impl FastQbwStore {
                         }
                     }
                 }
+            }
+        }
+
+        // Merge any tables discovered via ISYSIDX index_id==0 that SYSTABLE missed
+        for (oid, (tid, tname, pn)) in primary_idx_names {
+            if let Some(existing) = by_table_name.get_mut(&tname) {
+                if existing.object_id.unwrap_or(0) == 0 {
+                    existing.object_id = Some(oid);
+                }
+            } else {
+                by_table_name.insert(
+                    tname.clone(),
+                    QbwTableInfo {
+                        table_id: tid,
+                        object_id: Some(oid),
+                        name: tname,
+                        col_count: None,
+                        data_root_page: None,
+                        last_page: None,
+                        catalog_page: pn,
+                    },
+                );
             }
         }
 
@@ -334,10 +378,42 @@ impl FastQbwStore {
             },
         );
 
+        // Check abmc_unattended_user first: rows encode [u32 user_id][u8 len][username] cleanly
+        if let Some((root_pg, _)) = cat.root_for_table("abmc_unattended_user") {
+            for pn in self.walk_btree_extent_pages(root_pg, 6) {
+                let Ok(rows) = self.read_slotted_rows(pn) else {
+                    continue;
+                };
+                for row in rows {
+                    if let Some(uname) = parse_unattended_username(&row) {
+                        by_lower.entry(uname.to_ascii_lowercase()).or_insert_with(|| {
+                            QbwUserSummary {
+                                username: uname,
+                                role_hint: "QuickBooks User".to_string(),
+                                source_table: "abmc_unattended_user".to_string(),
+                            }
+                        });
+                    } else {
+                        for tok in extract_sa17_strings(&row) {
+                            if is_plausible_qb_username(&tok) {
+                                by_lower.entry(tok.to_ascii_lowercase()).or_insert_with(|| {
+                                    QbwUserSummary {
+                                        username: tok,
+                                        role_hint: "QuickBooks User".to_string(),
+                                        source_table: "abmc_unattended_user".to_string(),
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let user_tables = [
             ("abmc_current_users", "Active/Recent Session"),
-            ("abmc_user_edlist_pref", "QuickBooks User"),
-            ("abmc_unattended_user", "QB Unattended/Sync User"),
+            ("abmc_user_edlist_pref", "QuickBooks User Pref"),
+            ("abmc_key_permissions", "Key Permission User"),
         ];
         for (tbl_name, role) in user_tables {
             if let Some((root_pg, _)) = cat.root_for_table(tbl_name) {
@@ -347,7 +423,10 @@ impl FastQbwStore {
                     };
                     for row in rows {
                         for tok in extract_sa17_strings(&row) {
-                            if is_plausible_qb_username(&tok) {
+                            if is_plausible_qb_username(&tok)
+                                && !tok.chars().all(|c| c.is_ascii_digit() || c == '_')
+                                && tok.len() <= 24
+                            {
                                 by_lower.entry(tok.to_ascii_lowercase()).or_insert_with(|| {
                                     QbwUserSummary {
                                         username: tok,
@@ -362,7 +441,7 @@ impl FastQbwStore {
             }
         }
 
-        // Also check SYSUSER if ISYSPHYSIDX mapped it in our scanned range
+        // Also check SYSUSER if mapped
         if let Some((root_pg, _)) = cat.root_for_table("SYSUSER") {
             for pn in self.walk_btree_extent_pages(root_pg, 4) {
                 if let Ok(rows) = self.read_slotted_rows(pn) {
@@ -374,34 +453,6 @@ impl FastQbwStore {
                                         username: tok,
                                         role_hint: "SQL Anywhere User".to_string(),
                                         source_table: "SYSUSER".to_string(),
-                                    }
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Also check recent abmc_invoice_header last_edit_by tokens (often includes "Admin" or named users)
-        if let Some((root_pg, _)) = cat.root_for_table("abmc_invoice_header") {
-            for pn in self.walk_btree_extent_pages(root_pg, 3) {
-                if let Ok(rows) = self.read_slotted_rows(pn) {
-                    for row in rows.iter().take(40) {
-                        for tok in extract_sa17_strings(row) {
-                            if tok.eq_ignore_ascii_case("admin") {
-                                continue;
-                            }
-                            if is_plausible_qb_username(&tok)
-                                && tok.len() <= 24
-                                && !tok.contains(' ')
-                                && tok.chars().any(|c| c.is_ascii_lowercase())
-                            {
-                                by_lower.entry(tok.to_ascii_lowercase()).or_insert_with(|| {
-                                    QbwUserSummary {
-                                        username: tok,
-                                        role_hint: "Document Editor".to_string(),
-                                        source_table: "abmc_invoice_header".to_string(),
                                     }
                                 });
                             }
@@ -598,15 +649,15 @@ pub fn extract_qbw_dataset(path: &Path) -> Result<QbwExtractedDataset, String> {
     let mut customers = Vec::new();
     let mut seen_custs = BTreeSet::new();
     if let Some((root_pg, _)) = cat.root_for_table("abmc_customer_user") {
-        for pn in fast.walk_btree_extent_pages(root_pg, 48) {
-            if customers.len() >= 1_500 {
+        for pn in fast.walk_btree_extent_pages(root_pg, 80) {
+            if customers.len() >= 2_500 {
                 break;
             }
             let Ok(rows) = fast.read_slotted_rows(pn) else {
                 continue;
             };
             for row in rows {
-                if customers.len() >= 1_500 {
+                if customers.len() >= 2_500 {
                     break;
                 }
                 let parsed = parse_entity_fields(&extract_sa17_strings(&row));
@@ -650,7 +701,7 @@ pub fn extract_qbw_dataset(path: &Path) -> Result<QbwExtractedDataset, String> {
     let mut vendors = Vec::new();
     let mut seen_vends = BTreeSet::new();
     if let Some((root_pg, _)) = cat.root_for_table("abmc_vendor_user") {
-        for pn in fast.walk_btree_extent_pages(root_pg, 24) {
+        for pn in fast.walk_btree_extent_pages(root_pg, 40) {
             if vendors.len() >= 1_000 {
                 break;
             }
@@ -694,15 +745,15 @@ pub fn extract_qbw_dataset(path: &Path) -> Result<QbwExtractedDataset, String> {
     let mut seen_items = BTreeSet::new();
     for item_tbl in ["abmc_item_user", "abmc_item_internal"] {
         if let Some((root_pg, _)) = cat.root_for_table(item_tbl) {
-            for pn in fast.walk_btree_extent_pages(root_pg, 48) {
-                if items.len() >= 1_500 {
+            for pn in fast.walk_btree_extent_pages(root_pg, 96) {
+                if items.len() >= 2_500 {
                     break;
                 }
                 let Ok(rows) = fast.read_slotted_rows(pn) else {
                     continue;
                 };
                 for row in rows {
-                    if items.len() >= 1_500 {
+                    if items.len() >= 2_500 {
                         break;
                     }
                     let strings = extract_sa17_strings(&row);
@@ -802,63 +853,50 @@ pub fn extract_qbw_dataset(path: &Path) -> Result<QbwExtractedDataset, String> {
         }
     }
 
-    // 7. Invoices (`abmc_invoice_header` sample for snappy read-only browsing)
+    // 7. Invoices (`abmc_invoice_header` sample with real timestamps & ref numbers)
     let mut invoices = Vec::new();
     let mut seen_refs = BTreeSet::new();
     let fallback_date = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap_or_else(|| Utc::now().date_naive());
+    let ar_acct_id = accounts
+        .iter()
+        .find(|a| a.account_type == AccountType::AccountsReceivable)
+        .map(|a| a.list_id.clone())
+        .unwrap_or_default();
+    let ap_acct_id = accounts
+        .iter()
+        .find(|a| a.account_type == AccountType::AccountsPayable)
+        .map(|a| a.list_id.clone())
+        .unwrap_or_default();
+
     if let Some((root_pg, _)) = cat.root_for_table("abmc_invoice_header") {
-        for pn in fast.walk_btree_extent_pages(root_pg, 12) {
-            if invoices.len() >= 150 {
+        for pn in fast.walk_btree_extent_pages(root_pg, 16) {
+            if invoices.len() >= 250 {
                 break;
             }
             let Ok(rows) = fast.read_slotted_rows(pn) else {
                 continue;
             };
             for row in rows {
-                if invoices.len() >= 150 {
+                if invoices.len() >= 250 {
                     break;
                 }
-                let strings = extract_sa17_strings(&row);
-                let mut ref_num = None;
-                let mut cust_or_memo = Vec::new();
-                for s in strings {
-                    if is_qb_list_id(&s) {
-                        continue;
-                    }
-                    if ref_num.is_none()
-                        && s.len() <= 16
-                        && s.chars().any(|c| c.is_ascii_digit())
-                        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-                    {
-                        ref_num = Some(s);
-                    } else if is_clean_name(&s) {
-                        cust_or_memo.push(s);
-                    }
-                }
-                let rnum = ref_num.unwrap_or_else(|| format!("QBW-{}", invoices.len() + 1));
+                let (txn_id, rnum, memo, ent_hint, txn_date) =
+                    parse_txn_header_fields(&row, "qbw-inv", invoices.len() + 1, fallback_date);
                 if !seen_refs.insert(rnum.clone()) {
                     continue;
                 }
-                let memo = cust_or_memo.join(" | ");
                 invoices.push(Invoice {
                     header: TxnHeader {
-                        txn_id: format!("qbw-inv-{}", invoices.len() + 1),
+                        txn_id,
                         edit_sequence: 1,
                         kind: TxnKind::Invoice,
                         ref_number: rnum,
-                        txn_date: fallback_date,
+                        txn_date,
                         due_date: None,
                         ship_date: None,
                         entity_id: String::new(),
-                        entity_name: cust_or_memo
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| "QuickBooks Invoice Header".into()),
-                        account_id: accounts
-                            .iter()
-                            .find(|a| a.account_type == AccountType::AccountsReceivable)
-                            .map(|a| a.list_id.clone())
-                            .unwrap_or_default(),
+                        entity_name: ent_hint.unwrap_or_else(|| "QuickBooks Invoice Header".into()),
+                        account_id: ar_acct_id.clone(),
                         class_name: String::new(),
                         po_number: String::new(),
                         terms_name: String::new(),
@@ -883,6 +921,205 @@ pub fn extract_qbw_dataset(path: &Path) -> Result<QbwExtractedDataset, String> {
                     customer_message: String::new(),
                     source_sales_order_id: None,
                 });
+            }
+        }
+    }
+
+    // 8. Purchase Orders (`abmc_purchase_order_header`)
+    let mut purchase_orders = Vec::new();
+    let mut seen_pos = BTreeSet::new();
+    if let Some((root_pg, _)) = cat.root_for_table("abmc_purchase_order_header") {
+        for pn in fast.walk_btree_extent_pages(root_pg, 16) {
+            if purchase_orders.len() >= 250 {
+                break;
+            }
+            let Ok(rows) = fast.read_slotted_rows(pn) else {
+                continue;
+            };
+            for row in rows {
+                if purchase_orders.len() >= 250 {
+                    break;
+                }
+                let (txn_id, rnum, memo, ent_hint, txn_date) =
+                    parse_txn_header_fields(&row, "qbw-po", purchase_orders.len() + 1, fallback_date);
+                if rnum.starts_with("qbw-po") && memo.is_empty() {
+                    continue;
+                }
+                if !seen_pos.insert(rnum.clone()) {
+                    continue;
+                }
+                purchase_orders.push(PurchaseOrder {
+                    header: TxnHeader {
+                        txn_id,
+                        edit_sequence: 1,
+                        kind: TxnKind::PurchaseOrder,
+                        ref_number: rnum,
+                        txn_date,
+                        due_date: None,
+                        ship_date: None,
+                        entity_id: String::new(),
+                        entity_name: ent_hint.unwrap_or_else(|| "QuickBooks Purchase Order".into()),
+                        account_id: ap_acct_id.clone(),
+                        class_name: String::new(),
+                        po_number: String::new(),
+                        terms_name: String::new(),
+                        sales_rep: String::new(),
+                        ship_via: String::new(),
+                        fob: String::new(),
+                        memo,
+                        created_at: Utc::now(),
+                        updated_at: Utc::now(),
+                        is_closed: false,
+                    },
+                    vendor_address: Address::default(),
+                    ship_to_address: Address::default(),
+                    lines: Vec::new(),
+                    total: Money::ZERO,
+                    is_received_full: false,
+                });
+            }
+        }
+    }
+
+    // 9. Bills (`abmc_bill_check_header` + `abmc_bill_ccard_header`)
+    let mut bills = Vec::new();
+    let mut seen_bills = BTreeSet::new();
+    for bill_tbl in ["abmc_bill_check_header", "abmc_bill_ccard_header"] {
+        if let Some((root_pg, _)) = cat.root_for_table(bill_tbl) {
+            for pn in fast.walk_btree_extent_pages(root_pg, 12) {
+                if bills.len() >= 250 {
+                    break;
+                }
+                let Ok(rows) = fast.read_slotted_rows(pn) else {
+                    continue;
+                };
+                for row in rows {
+                    if bills.len() >= 250 {
+                        break;
+                    }
+                    let (txn_id, rnum, memo, ent_hint, txn_date) =
+                        parse_txn_header_fields(&row, "qbw-bill", bills.len() + 1, fallback_date);
+                    if rnum.starts_with("qbw-bill") && memo.is_empty() {
+                        continue;
+                    }
+                    if !seen_bills.insert(rnum.clone()) {
+                        continue;
+                    }
+                    bills.push(Bill {
+                        header: TxnHeader {
+                            txn_id,
+                            edit_sequence: 1,
+                            kind: TxnKind::Bill,
+                            ref_number: rnum,
+                            txn_date,
+                            due_date: None,
+                            ship_date: None,
+                            entity_id: String::new(),
+                            entity_name: ent_hint.unwrap_or_else(|| "QuickBooks Bill".into()),
+                            account_id: ap_acct_id.clone(),
+                            class_name: String::new(),
+                            po_number: String::new(),
+                            terms_name: String::new(),
+                            sales_rep: String::new(),
+                            ship_via: String::new(),
+                            fob: String::new(),
+                            memo,
+                            created_at: Utc::now(),
+                            updated_at: Utc::now(),
+                            is_closed: false,
+                        },
+                        ap_account_id: ap_acct_id.clone(),
+                        expense_lines: Vec::new(),
+                        lines: Vec::new(),
+                        total: Money::ZERO,
+                        amount_paid: Money::ZERO,
+                        balance_remaining: Money::ZERO,
+                        source_po_id: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // 10. Sales Orders (`abmc_sales_order_lineitem` / `abmc_estimate_header`)
+    let mut sales_orders = Vec::new();
+    let mut seen_sos = BTreeSet::new();
+    for so_tbl in ["abmc_sales_order_lineitem", "abmc_estimate_header"] {
+        if let Some((root_pg, _)) = cat.root_for_table(so_tbl) {
+            for pn in fast.walk_btree_extent_pages(root_pg, 8) {
+                if sales_orders.len() >= 100 {
+                    break;
+                }
+                let Ok(rows) = fast.read_slotted_rows(pn) else {
+                    continue;
+                };
+                for row in rows {
+                    if sales_orders.len() >= 100 {
+                        break;
+                    }
+                    let (txn_id, rnum, memo, ent_hint, txn_date) =
+                        parse_txn_header_fields(&row, "qbw-so", sales_orders.len() + 1, fallback_date);
+                    if !seen_sos.insert(rnum.clone()) {
+                        continue;
+                    }
+                    sales_orders.push(SalesOrder {
+                        header: TxnHeader {
+                            txn_id,
+                            edit_sequence: 1,
+                            kind: TxnKind::SalesOrder,
+                            ref_number: rnum,
+                            txn_date,
+                            due_date: None,
+                            ship_date: None,
+                            entity_id: String::new(),
+                            entity_name: ent_hint.unwrap_or_else(|| "QuickBooks Sales Order".into()),
+                            account_id: ar_acct_id.clone(),
+                            class_name: String::new(),
+                            po_number: String::new(),
+                            terms_name: String::new(),
+                            sales_rep: String::new(),
+                            ship_via: String::new(),
+                            fob: String::new(),
+                            memo,
+                            created_at: Utc::now(),
+                            updated_at: Utc::now(),
+                            is_closed: false,
+                        },
+                        bill_address: Address::default(),
+                        ship_address: Address::default(),
+                        lines: Vec::new(),
+                        subtotal: Money::ZERO,
+                        tax_amount: Money::ZERO,
+                        total: Money::ZERO,
+                        is_manually_closed: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // 11. Classes (`abmc_class`)
+    let mut classes = Vec::new();
+    let mut seen_cls = BTreeSet::new();
+    if let Some((root_pg, _)) = cat.root_for_table("abmc_class") {
+        for pn in fast.walk_btree_extent_pages(root_pg, 8) {
+            let Ok(rows) = fast.read_slotted_rows(pn) else {
+                continue;
+            };
+            for row in rows {
+                let parsed = parse_entity_fields(&extract_sa17_strings(&row));
+                if let Some(name) = parsed.name {
+                    if seen_cls.insert(name.to_ascii_lowercase()) {
+                        classes.push(Class {
+                            list_id: parsed
+                                .list_id
+                                .unwrap_or_else(|| format!("qbw-cls-{}", classes.len() + 1)),
+                            name: name.clone(),
+                            full_name: name,
+                            is_active: true,
+                        });
+                    }
+                }
             }
         }
     }
@@ -923,13 +1160,16 @@ pub fn extract_qbw_dataset(path: &Path) -> Result<QbwExtractedDataset, String> {
             cat.file_size_bytes
         ),
         format!(
-            "Extracted {} accounts, {} customers, {} vendors, {} items, {} terms, {} invoices, {} users (read-only)",
+            "Extracted {} accounts, {} customers, {} vendors, {} items, {} terms, {} classes, {} invoices, {} bills, {} POs, {} users (read-only)",
             accounts.len(),
             customers.len(),
             vendors.len(),
             items.len(),
             terms.len(),
+            classes.len(),
             invoices.len(),
+            bills.len(),
+            purchase_orders.len(),
             directory_users.len()
         ),
     ];
@@ -948,8 +1188,12 @@ pub fn extract_qbw_dataset(path: &Path) -> Result<QbwExtractedDataset, String> {
         vendors,
         items,
         terms,
+        classes,
         employees,
         invoices,
+        bills,
+        purchase_orders,
+        sales_orders,
         directory_users,
         notes,
     })
@@ -1042,10 +1286,103 @@ fn is_qb_list_id(s: &str) -> bool {
     if s.len() == 16 && s.chars().all(|c| c.is_ascii_hexdigit()) {
         return true;
     }
+    if s.len() == 16 && s.starts_with("000000") && s.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return true;
+    }
+    if s.len() >= 16 && s.starts_with("00000000") && s.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return true;
+    }
     if s.len() == 19 && s.contains('-') && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         return true;
     }
     false
+}
+
+/// Extracts `[user_id u32 LE][u8 len][username]` from `abmc_unattended_user` rows where `[00 E0 00 00 00 00]` precedes the user id.
+fn parse_unattended_username(row: &[u8]) -> Option<String> {
+    if row.len() < 12 {
+        return None;
+    }
+    for i in 0..=row.len() - 10 {
+        if row[i..i + 4] == [0x00, 0xE0, 0x00, 0x00] {
+            let ulen = row[i + 8] as usize;
+            if (3..=32).contains(&ulen) && i + 9 + ulen <= row.len() {
+                if let Ok(s) = std::str::from_utf8(&row[i + 9..i + 9 + ulen]) {
+                    let t = s.trim();
+                    if is_plausible_qb_username(t) {
+                        return Some(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Decodes paired or single SA17 Unix epoch seconds (`2010..2030`) into `NaiveDate`.
+fn extract_sa17_timestamp(row: &[u8]) -> Option<NaiveDate> {
+    use chrono::DateTime;
+    const MIN_TS: u32 = 1_262_304_000; // 2010-01-01
+    const MAX_TS: u32 = 1_893_456_000; // 2030-01-01
+    if row.len() < 4 {
+        return None;
+    }
+    let mut single: Option<u32> = None;
+    for i in 0..=row.len() - 4 {
+        let v1 = u32::from_le_bytes([row[i], row[i + 1], row[i + 2], row[i + 3]]);
+        if (MIN_TS..=MAX_TS).contains(&v1) {
+            if i + 8 <= row.len() {
+                let v2 = u32::from_le_bytes([row[i + 4], row[i + 5], row[i + 6], row[i + 7]]);
+                if (MIN_TS..=MAX_TS).contains(&v2) && v2 >= v1 && v2 - v1 < 600_000_000 {
+                    return DateTime::from_timestamp(v1 as i64, 0).map(|dt| dt.date_naive());
+                }
+            }
+            if single.is_none() {
+                single = Some(v1);
+            }
+        }
+    }
+    single.and_then(|ts| DateTime::from_timestamp(ts as i64, 0).map(|dt| dt.date_naive()))
+}
+
+fn parse_txn_header_fields(
+    row: &[u8],
+    prefix: &str,
+    seq: usize,
+    fallback_date: NaiveDate,
+) -> (String, String, String, Option<String>, NaiveDate) {
+    let strings = extract_sa17_strings(row);
+    let mut txn_id = None;
+    let mut ref_num = None;
+    let mut text_parts = Vec::new();
+    for s in strings {
+        if is_qb_list_id(&s) {
+            if txn_id.is_none() {
+                txn_id = Some(s);
+            } else if ref_num.is_none() && s.len() >= 16 && s.starts_with("00000000") {
+                let trimmed = s.trim_start_matches('0');
+                if !trimmed.is_empty() && trimmed.len() <= 12 && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                    ref_num = Some(trimmed.to_string());
+                }
+            }
+            continue;
+        }
+        if ref_num.is_none()
+            && s.len() <= 16
+            && s.chars().any(|c| c.is_ascii_digit())
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            ref_num = Some(s);
+        } else if is_clean_name(&s) {
+            text_parts.push(s);
+        }
+    }
+    let tid = txn_id.unwrap_or_else(|| format!("{prefix}-{seq}"));
+    let rnum = ref_num.unwrap_or_else(|| format!("{prefix}-{seq}"));
+    let ent_hint = text_parts.first().cloned();
+    let memo = text_parts.join(" | ");
+    let dt = extract_sa17_timestamp(row).unwrap_or(fallback_date);
+    (tid, rnum, memo, ent_hint, dt)
 }
 
 fn is_account_number_token(s: &str) -> bool {
@@ -1206,7 +1543,7 @@ fn infer_net_days(name: &str) -> u16 {
     30
 }
 
-fn scan_sysphysidx_body(body: &[u8], total_pages: u32) -> Vec<(u32, u32, u32)> {
+fn scan_sysphysidx_body(body: &[u8], total_pages: u32) -> Vec<(u32, u32, u32, bool)> {
     let mut out = Vec::new();
     if body.len() < 20 {
         return out;
@@ -1214,17 +1551,76 @@ fn scan_sysphysidx_body(body: &[u8], total_pages: u32) -> Vec<(u32, u32, u32)> {
     let mut i = 0usize;
     let limit = body.len() - 20;
     while i <= limit {
-        if body[i + 1] == 0x00 && body[i + 2] == 0x00 && body[i + 3] == 0xC0 {
+        let flag = body[i + 3];
+        if body[i + 1] == 0x00 && body[i + 2] == 0x00 && (flag == 0xC0 || flag == 0x80) {
             let tid = u32::from_le_bytes([body[i + 4], body[i + 5], body[i + 6], body[i + 7]]);
             let idx_id = u32::from_le_bytes([body[i + 8], body[i + 9], body[i + 10], body[i + 11]]);
             let root_pg =
                 u32::from_le_bytes([body[i + 12], body[i + 13], body[i + 14], body[i + 15]]);
             let row_cnt =
                 u32::from_le_bytes([body[i + 16], body[i + 17], body[i + 18], body[i + 19]]);
-            if idx_id == 0 && tid > 0 && tid < 100_000 && root_pg > 0 && root_pg < total_pages {
-                out.push((tid, root_pg, row_cnt));
+            let looks_named_isysidx = flag == 0x80
+                && i + 32 <= body.len()
+                && (body[i + 28] >= 3
+                    && body[i + 29..body.len().min(i + 33)]
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || *b == b'_'));
+            if idx_id == 0
+                && !looks_named_isysidx
+                && tid > 0
+                && tid < 100_000
+                && root_pg > 0
+                && root_pg < total_pages
+            {
+                out.push((tid, root_pg, row_cnt, flag == 0xC0));
                 i += 20;
                 continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Parses primary table name entries from `ISYSIDX` tuples (`<len> 00 00 80 <oid u32 LE> 00 00 00 00 <tid u32 LE> ... <name_len> <name>`).
+fn scan_isysidx_primary_names(body: &[u8]) -> Vec<(u32, u32, String)> {
+    let mut out = Vec::new();
+    if body.len() < 34 {
+        return out;
+    }
+    let mut i = 0usize;
+    while i + 34 <= body.len() {
+        let rlen = body[i] as usize;
+        if (0x22..=0x80).contains(&rlen)
+            && body[i + 1] == 0x00
+            && body[i + 2] == 0x00
+            && (body[i + 3] == 0x80 || body[i + 3] == 0xC0)
+            && body[i + 8..i + 12] == [0, 0, 0, 0]
+            && body[i + 16..i + 20] == [0, 0, 0, 0]
+        {
+            let oid = u32::from_le_bytes([body[i + 4], body[i + 5], body[i + 6], body[i + 7]]);
+            let tid = u32::from_le_bytes([body[i + 12], body[i + 13], body[i + 14], body[i + 15]]);
+            // Name length byte sits at i + 28 (after 8-byte flags/padding) or nearby i + 22..30
+            for n_off in [28usize, 26, 27, 29] {
+                if i + n_off >= body.len() {
+                    continue;
+                }
+                let nlen = body[i + n_off] as usize;
+                let s0 = i + n_off + 1;
+                let s1 = s0 + nlen;
+                if (3..=64).contains(&nlen) && s1 <= body.len() {
+                    let nb = &body[s0..s1];
+                    if nb[0].is_ascii_alphabetic()
+                        && nb.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                    {
+                        if let Ok(name) = std::str::from_utf8(nb) {
+                            if !name.starts_with("idx_") && oid > 0 && oid < 100_000 {
+                                out.push((oid, tid, name.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
         i += 1;
@@ -1402,13 +1798,16 @@ mod tests {
         assert!(!ds.accounts.is_empty(), "expected extracted accounts");
         assert!(!ds.customers.is_empty(), "expected extracted customers");
         assert!(!ds.vendors.is_empty(), "expected extracted vendors");
+        assert!(ds.items.len() >= 200, "items={}", ds.items.len());
         assert!(!ds.terms.is_empty(), "expected extracted terms");
+        assert!(!ds.purchase_orders.is_empty(), "expected extracted POs");
+        assert!(!ds.bills.is_empty(), "expected extracted bills");
 
         let (checked, failures) = verify_qbw_crc_integrity(p, Some(256)).expect("crc check");
         assert!(checked > 0);
         assert_eq!(failures, 0);
         println!(
-            "QBW Verified OK: tables={} roots={} accounts={} customers={} vendors={} items={} terms={} invoices={} users={} crc_checked={}",
+            "QBW Verified OK: tables={} roots={} accounts={} customers={} vendors={} items={} terms={} classes={} invoices={} bills={} pos={} sos={} users={} crc_checked={}",
             ds.table_count,
             ds.resolved_root_count,
             ds.accounts.len(),
@@ -1416,7 +1815,11 @@ mod tests {
             ds.vendors.len(),
             ds.items.len(),
             ds.terms.len(),
+            ds.classes.len(),
             ds.invoices.len(),
+            ds.bills.len(),
+            ds.purchase_orders.len(),
+            ds.sales_orders.len(),
             ds.directory_users.len(),
             checked
         );

@@ -25,6 +25,7 @@ $files = @(
     "fossbooks.exe",
     "fossbooks-db.exe",
     "fossbooks-launcher.exe",
+    "fossbooks-brand-studio.exe",
     "SHA256SUMS.txt",
     "releases.json"
 )

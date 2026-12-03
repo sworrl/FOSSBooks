@@ -390,6 +390,7 @@ pub fn download_and_verify_component(
         run_hidden_powershell(&format!(
             "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
              $wc = New-Object System.Net.WebClient; \
+             $wc.CachePolicy = New-Object System.Net.Cache.RequestCachePolicy([System.Net.Cache.RequestCacheLevel]::BypassCache); \
              $wc.Headers.Add('User-Agent', 'FOSSBooks-Updater/27'); \
              $wc.DownloadFile('{s_esc}', '{d_esc}')"
         ))?;

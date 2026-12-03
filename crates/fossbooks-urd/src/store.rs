@@ -1517,6 +1517,9 @@ impl UrdStore {
             for t in &ds.terms {
                 self.put_encrypted(&mut entities, &format!("term:{}", t.list_id), t)?;
             }
+            for cls in &ds.classes {
+                self.put_encrypted(&mut entities, &format!("cls:{}", cls.list_id), cls)?;
+            }
             for c in &ds.customers {
                 self.put_encrypted(&mut entities, &format!("cust:{}", c.list_id), c)?;
             }
@@ -1531,6 +1534,15 @@ impl UrdStore {
             }
             for inv in &ds.invoices {
                 self.put_encrypted(&mut entities, &format!("inv:{}", inv.header.txn_id), inv)?;
+            }
+            for b in &ds.bills {
+                self.put_encrypted(&mut entities, &format!("bill:{}", b.header.txn_id), b)?;
+            }
+            for po in &ds.purchase_orders {
+                self.put_encrypted(&mut entities, &format!("po:{}", po.header.txn_id), po)?;
+            }
+            for so in &ds.sales_orders {
+                self.put_encrypted(&mut entities, &format!("so:{}", so.header.txn_id), so)?;
             }
 
             let summary_raw = serde_json::to_vec(&(

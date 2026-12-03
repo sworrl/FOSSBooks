@@ -463,13 +463,15 @@ impl BackendBridge for QbwReadOnlyBridge {
                             + self.dataset.items.len()) as u64,
                         freshness: "Live Read-Only Decode".into(),
                         notes: format!(
-                            "Accts {}, Custs {}, Vends {}, Items {}, Terms {}, Invoices {}",
+                            "Accts {}, Custs {}, Vends {}, Items {}, Terms {}, Invoices {}, Bills {}, POs {}",
                             self.dataset.accounts.len(),
                             self.dataset.customers.len(),
                             self.dataset.vendors.len(),
                             self.dataset.items.len(),
                             self.dataset.terms.len(),
-                            self.dataset.invoices.len()
+                            self.dataset.invoices.len(),
+                            self.dataset.bills.len(),
+                            self.dataset.purchase_orders.len()
                         ),
                     });
                 }
@@ -488,6 +490,9 @@ impl BackendBridge for QbwReadOnlyBridge {
                 counts.insert("items".into(), self.dataset.items.len() as u64);
                 counts.insert("terms".into(), self.dataset.terms.len() as u64);
                 counts.insert("invoices".into(), self.dataset.invoices.len() as u64);
+                counts.insert("bills".into(), self.dataset.bills.len() as u64);
+                counts.insert("purchase_orders".into(), self.dataset.purchase_orders.len() as u64);
+                counts.insert("sales_orders".into(), self.dataset.sales_orders.len() as u64);
                 counts.insert("users".into(), self.dataset.user_count_in_file as u64);
                 self.queue.push(RpcResponse::LiveUrdStats {
                     company_file: self.open_result.file_path.clone(),
@@ -502,8 +507,8 @@ impl BackendBridge for QbwReadOnlyBridge {
                     vendor_count: self.dataset.vendors.len() as u64,
                     item_count: self.dataset.items.len() as u64,
                     invoice_count: self.dataset.invoices.len() as u64,
-                    sales_order_count: 0,
-                    purchase_order_count: 0,
+                    sales_order_count: self.dataset.sales_orders.len() as u64,
+                    purchase_order_count: self.dataset.purchase_orders.len() as u64,
                     journal_seq: 0,
                     audit_seq: self.dataset.table_count as u64,
                     file_bytes,
@@ -535,14 +540,21 @@ impl BackendBridge for QbwReadOnlyBridge {
                     }
                 }
             }
-            RpcRequest::ListSalesOrders(_) => RpcResponse::SalesOrders(Self::empty_page()),
-            RpcRequest::ListPurchaseOrders(_) => RpcResponse::PurchaseOrders(Self::empty_page()),
-            RpcRequest::ListBills(_) => RpcResponse::Bills(Self::empty_page()),
+            RpcRequest::ListSalesOrders(p) => {
+                RpcResponse::SalesOrders(PageResponse::paginate(self.dataset.sales_orders.clone(), p))
+            }
+            RpcRequest::ListPurchaseOrders(p) => RpcResponse::PurchaseOrders(PageResponse::paginate(
+                self.dataset.purchase_orders.clone(),
+                p,
+            )),
+            RpcRequest::ListBills(p) => {
+                RpcResponse::Bills(PageResponse::paginate(self.dataset.bills.clone(), p))
+            }
             RpcRequest::ListLookups => RpcResponse::Lookups(LookupsBundle {
                 terms: self.dataset.terms.clone(),
                 price_levels: Vec::new(),
                 tax_codes: Vec::new(),
-                classes: Vec::new(),
+                classes: self.dataset.classes.clone(),
                 sites: Vec::new(),
                 employees: self.dataset.employees.clone(),
             }),
@@ -880,8 +892,8 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
     }
 
     println!(
-        "[PASS] Bridge Metrics  | Company='{}' | Edition='{}' | Accounts={} | Customers={} | Vendors={} | Items={} | Terms={} | Users={} | IntegrityOK={}",
-        m.company_name, m.edition, accts, custs, vends, items, terms, users, cok
+        "[PASS] Bridge Metrics  | Company='{}' | Edition='{}' | Accounts={} | Customers={} | Vendors={} | Items={} | Invoices={} | POs={} | SOs={} | Terms={} | Users={} | IntegrityOK={}",
+        m.company_name, m.edition, accts, custs, vends, items, m.invoice_count, m.purchase_order_count, m.sales_order_count, terms, users, cok
     );
     println!(
         "[PASS] Provenance/Mode | Mode={:?} | Source={}",
