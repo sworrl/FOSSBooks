@@ -21,8 +21,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const DEFAULT_PIPE: &str = r"\\.\pipe\fossbooks-db";
-const DEFAULT_TCP: &str = "127.0.0.1:24840";
+pub(crate) const DEFAULT_PIPE: &str = r"\\.\pipe\fossbooks-db";
+pub(crate) const DEFAULT_TCP: &str = "127.0.0.1:24840";
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/branding/fossbooks-logo-64.png");
 
 fn load_viewport_icon() -> Option<Arc<egui::IconData>> {
@@ -35,7 +35,7 @@ fn load_viewport_icon() -> Option<Arc<egui::IconData>> {
     }))
 }
 
-struct NativeRpcBridge {
+pub(crate) struct NativeRpcBridge {
     kind: ClientTransportKind,
     tx: Sender<RpcRequest>,
     rx: Receiver<RpcResponse>,
@@ -64,7 +64,7 @@ impl BackendBridge for NativeRpcBridge {
     }
 }
 
-enum Endpoint {
+pub(crate) enum Endpoint {
     #[cfg(windows)]
     NamedPipe(String),
     #[cfg(unix)]
@@ -72,7 +72,7 @@ enum Endpoint {
     Tcp(String),
 }
 
-fn try_connect_bridge(endpoint: Endpoint, kind: ClientTransportKind) -> Option<NativeRpcBridge> {
+pub(crate) fn try_connect_bridge(endpoint: Endpoint, kind: ClientTransportKind) -> Option<NativeRpcBridge> {
     let (req_tx, req_rx) = mpsc::channel::<RpcRequest>();
     let (resp_tx, resp_rx) = mpsc::channel::<RpcResponse>();
     let (ready_tx, ready_rx) = mpsc::channel::<bool>();

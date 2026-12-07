@@ -71,6 +71,14 @@ impl SessionRegistry {
         out
     }
 
+    pub fn list_locks(&mut self) -> Vec<RecordLockInfo> {
+        let now = Utc::now();
+        self.prune(now);
+        let mut out: Vec<_> = self.locks.values().cloned().collect();
+        out.sort_by(|a, b| b.acquired_at.cmp(&a.acquired_at));
+        out
+    }
+
     pub fn acquire_lock(
         &mut self,
         record_key: String,
@@ -686,16 +694,34 @@ pub async fn spawn_tcp_listener(
     state: Arc<ServerState>,
     addr: &str,
 ) -> std::io::Result<std::net::SocketAddr> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    spawn_tcp_listener_with_shutdown(state, addr, rx).await
+}
+
+pub async fn spawn_tcp_listener_with_shutdown(
+    state: Arc<ServerState>,
+    addr: &str,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<std::net::SocketAddr> {
     let listener = TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     tokio::spawn(async move {
         loop {
-            match listener.accept().await {
-                Ok((sock, _)) => {
-                    let st = state.clone();
-                    tokio::spawn(serve_stream(st, sock));
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
                 }
-                Err(_) => break,
+                res = listener.accept() => {
+                    match res {
+                        Ok((sock, _)) => {
+                            let st = state.clone();
+                            tokio::spawn(serve_stream(st, sock));
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
         }
     });
@@ -704,6 +730,16 @@ pub async fn spawn_tcp_listener(
 
 #[cfg(windows)]
 pub fn spawn_named_pipe_listener(state: Arc<ServerState>, pipe_name: &str) -> std::io::Result<()> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    spawn_named_pipe_listener_with_shutdown(state, pipe_name, rx)
+}
+
+#[cfg(windows)]
+pub fn spawn_named_pipe_listener_with_shutdown(
+    state: Arc<ServerState>,
+    pipe_name: &str,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     let name = pipe_name.to_string();
@@ -713,15 +749,24 @@ pub fn spawn_named_pipe_listener(state: Arc<ServerState>, pipe_name: &str) -> st
 
     tokio::spawn(async move {
         loop {
-            if server.connect().await.is_err() {
-                break;
-            }
-            let connected = server;
-            let st = state.clone();
-            tokio::spawn(serve_stream(st, connected));
-            match ServerOptions::new().create(&name) {
-                Ok(next) => server = next,
-                Err(_) => break,
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                res = server.connect() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    let connected = server;
+                    let st = state.clone();
+                    tokio::spawn(serve_stream(st, connected));
+                    match ServerOptions::new().create(&name) {
+                        Ok(next) => server = next,
+                        Err(_) => break,
+                    }
+                }
             }
         }
     });
@@ -730,16 +775,35 @@ pub fn spawn_named_pipe_listener(state: Arc<ServerState>, pipe_name: &str) -> st
 
 #[cfg(unix)]
 pub fn spawn_unix_socket_listener(state: Arc<ServerState>, sock_path: &str) -> std::io::Result<()> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    spawn_unix_socket_listener_with_shutdown(state, sock_path, rx)
+}
+
+#[cfg(unix)]
+pub fn spawn_unix_socket_listener_with_shutdown(
+    state: Arc<ServerState>,
+    sock_path: &str,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let _ = std::fs::remove_file(sock_path);
     let listener = tokio::net::UnixListener::bind(sock_path)?;
     tokio::spawn(async move {
         loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    let st = state.clone();
-                    tokio::spawn(serve_stream(st, stream));
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
                 }
-                Err(_) => break,
+                res = listener.accept() => {
+                    match res {
+                        Ok((stream, _)) => {
+                            let st = state.clone();
+                            tokio::spawn(serve_stream(st, stream));
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
         }
     });

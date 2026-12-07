@@ -34,6 +34,9 @@ pub trait StartupHandle {
     fn open_company_bridge(&self, _res: &CompanyOpenResult) -> Option<Box<dyn crate::BackendBridge>> {
         None
     }
+    fn host_company_on_server(&self, _file_path: &str, _lan_share: bool) -> Result<String, String> {
+        Err("Database server host launcher is only available in the native desktop build.".into())
+    }
 }
 
 #[derive(Default)]
@@ -755,7 +758,7 @@ pub fn render_company_startup(
                 );
                 ui.checkbox(
                     &mut state.multi_user_mode,
-                    "Open company file in Multi-User Mode",
+                    "Host / Share on Network (Start Multi-User DB Server)",
                 );
 
                 if !state.status_msg.is_empty() && !state.status_ok {

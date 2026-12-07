@@ -801,6 +801,14 @@ impl eframe::App for FossBooksApp {
                                 self.open_tab(OpenTab::ServerAudit);
                                 ui.close_menu();
                             }
+                            if ui.button("Host Multi-User Access (Start DB Server)...").clicked() {
+                                let p = self.snap.live_company_file.clone();
+                                match self.startup.host_company_on_server(&p, true) {
+                                    Ok(msg) => self.snap.status_message = msg,
+                                    Err(err) => self.snap.status_message = err,
+                                }
+                                ui.close_menu();
+                            }
                         });
                         ui.separator();
                         if ui.button("Server & Read/Write Vetting Guard...").clicked() {
@@ -1961,10 +1969,16 @@ impl eframe::App for FossBooksApp {
                                 );
                             }
                             OpenTab::ServerAudit => {
-                                if let ServerAuditAction::OpenTab(t) =
-                                    render_server_audit(ui, &self.snap, self.bridge.as_mut(), &pal)
-                                {
-                                    self.open_tab(t);
+                                match render_server_audit(ui, &self.snap, self.bridge.as_mut(), &pal) {
+                                    ServerAuditAction::None => {}
+                                    ServerAuditAction::OpenTab(t) => self.open_tab(t),
+                                    ServerAuditAction::LaunchDbServer => {
+                                        let p = self.snap.live_company_file.clone();
+                                        match self.startup.host_company_on_server(&p, true) {
+                                            Ok(msg) => self.snap.status_message = msg,
+                                            Err(err) => self.snap.status_message = err,
+                                        }
+                                    }
                                 }
                             }
                         });

@@ -76,6 +76,63 @@ fn open_verified_fbw(fbw_path: &Path) -> Result<(UrdStore, PathBuf), String> {
 #[derive(Default)]
 pub struct NativeStartupHandle;
 
+fn resolve_db_server_exe() -> Option<PathBuf> {
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let sibling = dir.join("fossbooks-db.exe");
+            if sibling.exists() {
+                return Some(sibling);
+            }
+        }
+    }
+    for rel in [
+        r"target\release\fossbooks-db.exe",
+        r"target\debug\fossbooks-db.exe",
+        r"dist\fossbooks-db.exe",
+    ] {
+        let p = PathBuf::from(rel);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn spawn_db_server_for_fbw(file_path: &str, lan_share: bool) -> Result<String, String> {
+    let trimmed = file_path.trim();
+    if trimmed.to_ascii_lowercase().ends_with(".qbw")
+        || trimmed.to_ascii_lowercase().ends_with(".adr")
+    {
+        return Err(
+            "Native .qbw files open strictly read-only inside FOSSBooks without a DB server. Convert to .fbw in Onboarding to share over the network."
+                .into(),
+        );
+    }
+    let db_exe = resolve_db_server_exe().ok_or_else(|| {
+        "Could not locate fossbooks-db.exe beside FOSSBooks or in dist/."
+            .to_string()
+    })?;
+    let mut cmd = Command::new(&db_exe);
+    if !trimmed.is_empty() {
+        let p = Path::new(trimmed);
+        cmd.args(["--company-file", trimmed]);
+        if let Some(parent) = p.parent() {
+            cmd.args(["--data-dir", &parent.to_string_lossy()]);
+        }
+        cmd.arg("--auto-start");
+    }
+    if lan_share {
+        cmd.args(["--tcp-addr", "0.0.0.0:24840", "--http-addr", "0.0.0.0:24841"]);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("Failed to start FOSSBooks Database Server Manager: {e}"))?;
+    Ok(if trimmed.is_empty() {
+        "Launched FOSSBooks Database Server Manager.".into()
+    } else {
+        format!("Launched FOSSBooks Database Server Manager hosting '{trimmed}'.")
+    })
+}
+
 impl StartupHandle for NativeStartupHandle {
     fn session_identity(&self) -> UserSessionIdentity {
         current_user_identity()
@@ -241,6 +298,34 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     fn open_company_bridge(&self, res: &CompanyOpenResult) -> Option<Box<dyn BackendBridge>> {
         match res.kind {
             CompanyFileKind::UrdFbw => {
+                if res.multi_user_mode {
+                    #[cfg(windows)]
+                    {
+                        if let Some(b) = crate::try_connect_bridge(
+                            crate::Endpoint::NamedPipe(crate::DEFAULT_PIPE.to_string()),
+                            ClientTransportKind::RdsNamedPipe,
+                        ) {
+                            return Some(Box::new(b) as Box<dyn BackendBridge>);
+                        }
+                        if spawn_db_server_for_fbw(&res.file_path, true).is_ok() {
+                            for _ in 0..20 {
+                                std::thread::sleep(std::time::Duration::from_millis(150));
+                                if let Some(b) = crate::try_connect_bridge(
+                                    crate::Endpoint::NamedPipe(crate::DEFAULT_PIPE.to_string()),
+                                    ClientTransportKind::RdsNamedPipe,
+                                ) {
+                                    return Some(Box::new(b) as Box<dyn BackendBridge>);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(b) = crate::try_connect_bridge(
+                        crate::Endpoint::Tcp(crate::DEFAULT_TCP.to_string()),
+                        ClientTransportKind::LanTcp,
+                    ) {
+                        return Some(Box::new(b) as Box<dyn BackendBridge>);
+                    }
+                }
                 EmbeddedUrdBridge::open(Path::new(&res.file_path), &res.signed_in_user)
                     .ok()
                     .map(|b| Box::new(b) as Box<dyn BackendBridge>)
@@ -251,8 +336,16 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             CompanyFileKind::StandaloneDemo => {
                 Some(Box::new(LocalDemoBridge::default()) as Box<dyn BackendBridge>)
             }
-            CompanyFileKind::LanServer => None,
+            CompanyFileKind::LanServer => crate::try_connect_bridge(
+                crate::Endpoint::Tcp(res.file_path.clone()),
+                ClientTransportKind::LanTcp,
+            )
+            .map(|b| Box::new(b) as Box<dyn BackendBridge>),
         }
+    }
+
+    fn host_company_on_server(&self, file_path: &str, lan_share: bool) -> Result<String, String> {
+        spawn_db_server_for_fbw(file_path, lan_share)
     }
 }
 

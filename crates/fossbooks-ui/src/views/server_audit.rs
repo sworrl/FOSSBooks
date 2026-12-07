@@ -9,6 +9,7 @@ use fossbooks_proto::{DataSourceOrigin, RpcRequest, SessionRole};
 pub enum ServerAuditAction {
     None,
     OpenTab(OpenTab),
+    LaunchDbServer,
 }
 
 pub fn render_server_audit(
@@ -31,6 +32,18 @@ pub fn render_server_audit(
                         .color(pal.domain_title),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Launch DB Server Manager...").color(pal.on_accent),
+                            )
+                            .fill(pal.blue_accent),
+                        )
+                        .on_hover_text("Start FOSSBooks Database Server Manager to share a .fbw file over the network")
+                        .clicked()
+                    {
+                        act = ServerAuditAction::LaunchDbServer;
+                    }
                     if ui.button("Create Sealed Backup").clicked() {
                         bridge.send(RpcRequest::TriggerBackup);
                     }

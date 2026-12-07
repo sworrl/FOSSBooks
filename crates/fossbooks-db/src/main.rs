@@ -1,3 +1,7 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod gui;
+
 use fossbooks_core::starter::demo_dataset;
 use fossbooks_db::{
     build_http_router, spawn_tcp_listener, ServerState, DEFAULT_HTTP_ADDR, DEFAULT_PIPE_NAME,
@@ -5,25 +9,36 @@ use fossbooks_db::{
 };
 use fossbooks_urd::import_piparr::import_piparr_directory;
 use fossbooks_urd::{load_or_create_master_key, restrict_dir_to_admins, DerivedKeys, UrdStore};
+use gui::{run_server_manager_gui, ServerManagerConfig};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing::{error, info};
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "fossbooks_db=info,info".into()),
-        )
-        .init();
-
-    let args: Vec<String> = std::env::args().collect();
-    let mut data_dir = PathBuf::from(r"C:\FOSSBooks\data");
+fn default_data_dir() -> PathBuf {
     if !cfg!(windows) {
-        data_dir = PathBuf::from("./fossbooks_data");
+        return PathBuf::from("./fossbooks_data");
     }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let local_data = PathBuf::from(local).join("FOSSBooks").join("data");
+        if local_data.exists() {
+            return local_data;
+        }
+    }
+    PathBuf::from(r"C:\FOSSBooks\data")
+}
+
+fn split_port(addr: &str, fallback: &str) -> String {
+    addr.rsplit(':')
+        .next()
+        .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut data_dir = default_data_dir();
     let mut company_file: Option<PathBuf> = None;
     let mut pipe_name = DEFAULT_PIPE_NAME.to_string();
     let mut tcp_addr = DEFAULT_TCP_ADDR.to_string();
@@ -33,16 +48,22 @@ async fn main() {
     let mut verify_only = false;
     let mut backup_out: Option<PathBuf> = None;
     let mut web_dist: Option<PathBuf> = None;
+    let mut headless = false;
+    let mut auto_start = false;
+    let mut lan_share = false;
+    let mut screenshot_out: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--data-dir" if i + 1 < args.len() => {
                 data_dir = PathBuf::from(&args[i + 1]);
+                auto_start = true;
                 i += 2;
             }
             "--company-file" if i + 1 < args.len() => {
                 company_file = Some(PathBuf::from(&args[i + 1]));
+                auto_start = true;
                 i += 2;
             }
             "--pipe-name" if i + 1 < args.len() => {
@@ -51,6 +72,7 @@ async fn main() {
             }
             "--tcp-addr" if i + 1 < args.len() => {
                 tcp_addr = args[i + 1].clone();
+                lan_share = tcp_addr.starts_with("0.0.0.0");
                 i += 2;
             }
             "--http-addr" if i + 1 < args.len() => {
@@ -63,10 +85,12 @@ async fn main() {
             }
             "--import-piparr" if i + 1 < args.len() => {
                 import_dir = Some(PathBuf::from(&args[i + 1]));
+                headless = true;
                 i += 2;
             }
             "--backup" if i + 1 < args.len() => {
                 backup_out = Some(PathBuf::from(&args[i + 1]));
+                headless = true;
                 i += 2;
             }
             "--seed-demo" => {
@@ -75,13 +99,89 @@ async fn main() {
             }
             "--verify-chain" => {
                 verify_only = true;
+                headless = true;
                 i += 1;
+            }
+            "--headless" | "--service" => {
+                headless = true;
+                i += 1;
+            }
+            "--auto-start" => {
+                auto_start = true;
+                i += 1;
+            }
+            "--lan" => {
+                lan_share = true;
+                i += 1;
+            }
+            "--screenshot" if i + 1 < args.len() => {
+                screenshot_out = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
             }
             _ => {
                 i += 1;
             }
         }
     }
+
+    if headless {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(run_headless(
+            data_dir,
+            company_file,
+            pipe_name,
+            tcp_addr,
+            http_addr,
+            seed_demo,
+            import_dir,
+            verify_only,
+            backup_out,
+            web_dist,
+        ));
+        return;
+    }
+
+    let cfg = ServerManagerConfig {
+        data_dir,
+        company_file,
+        pipe_name,
+        tcp_port: split_port(&tcp_addr, "24840"),
+        http_port: split_port(&http_addr, "24841"),
+        lan_share,
+        seed_demo,
+        web_dist,
+        auto_start,
+        screenshot_out,
+    };
+    if let Err(e) = run_server_manager_gui(cfg) {
+        eprintln!("FOSSBooks Database Server Manager GUI error: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_headless(
+    data_dir: PathBuf,
+    company_file: Option<PathBuf>,
+    pipe_name: String,
+    tcp_addr: String,
+    http_addr: String,
+    seed_demo: bool,
+    import_dir: Option<PathBuf>,
+    verify_only: bool,
+    backup_out: Option<PathBuf>,
+    web_dist: Option<PathBuf>,
+) {
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "fossbooks_db=info,info".into()),
+        )
+        .init();
 
     let db_path = company_file.unwrap_or_else(|| data_dir.join("company.fbw"));
     let key_dir = data_dir.join("keys");
@@ -124,7 +224,9 @@ async fn main() {
     }
 
     if let Some(out) = backup_out {
-        let rep = store.backup_sealed(&out, 64 * 1024 * 1024).expect("sealed backup");
+        let rep = store
+            .backup_sealed(&out, 64 * 1024 * 1024)
+            .expect("sealed backup");
         println!("{}", serde_json::to_string_pretty(&rep).unwrap());
         return;
     }
