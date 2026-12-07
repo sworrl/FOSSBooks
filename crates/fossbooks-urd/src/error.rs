@@ -30,4 +30,6 @@ pub enum UrdError {
     InsufficientDiskSpace { free_bytes: u64, min_bytes: u64 },
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("authentication failed: {0}")]
+    Auth(String),
 }

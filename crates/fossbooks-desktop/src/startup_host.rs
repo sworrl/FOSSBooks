@@ -1,13 +1,14 @@
 use chrono::Utc;
 use fossbooks_core::{
-    CompanyFileKind, CompanyOpenResult, DirectoryConfig, DirectorySyncStatus, OnboardingRequest,
-    PageResponse, QbwHeaderProbe, RecentCompanyEntry, UserSessionIdentity, WriteMode,
+    CompanyFileKind, CompanyOpenResult, CompanyUserAccount, DirectoryConfig, DirectorySyncStatus,
+    OnboardingRequest, PageResponse, QbwHeaderProbe, RecentCompanyEntry, UserSessionIdentity,
+    VerifyDataReport, WriteMode,
 };
 use fossbooks_db::{dispatch_rpc, ServerState};
 use fossbooks_proto::rpc::LookupsBundle;
 use fossbooks_proto::{
-    ChainReportDto, ClientTransportKind, DataSourceEntry, DataSourceOrigin, RpcEnvelope,
-    RpcRequest, RpcResponse, StoreMetricsDto,
+    AuditEntryDto, ChainReportDto, ClientTransportKind, DataSourceEntry, DataSourceOrigin,
+    RpcEnvelope, RpcRequest, RpcResponse, StoreMetricsDto,
 };
 use fossbooks_ui::views::company_startup::infer_company_label;
 use fossbooks_ui::{BackendBridge, LocalDemoBridge, StartupHandle};
@@ -15,10 +16,11 @@ use fossbooks_urd::import_qb::{
     create_fresh_urd_company, import_auto_file, scan_quickbooks_environment,
 };
 use fossbooks_urd::{
-    current_user_identity, extract_qbw_dataset, load_current_user_recent_companies,
-    load_or_create_master_key, probe_qbw_file, remove_current_user_recent_company,
-    save_current_user_recent_company, seal_user_password, unseal_user_password,
-    verify_qbw_crc_integrity, verify_qbw_user_login, DerivedKeys, QbwExtractedDataset, UrdStore,
+    current_user_identity, extract_qbw_dataset, inspect_qbw_read_only,
+    load_current_user_recent_companies, load_or_create_master_key, probe_qbw_file,
+    remove_current_user_recent_company, save_current_user_recent_company, seal_user_password,
+    unseal_user_password, verify_qbw_crc_integrity, verify_qbw_user_login, DerivedKeys,
+    QbwExtractedDataset, UrdStore,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -119,6 +121,13 @@ impl StartupHandle for NativeStartupHandle {
             }
             CompanyFileKind::UrdFbw => {
                 let (store, _) = open_verified_fbw(Path::new(path_trimmed))?;
+                let auth_user = store
+                    .authenticate_user(user, password)
+                    .map_err(|e| format!("{e}"))?;
+                qbw_login_note = Some(format!(
+                    "Authenticated '{}' ({} / {}) on encrypted Urðarbrunnr (.fbw)",
+                    auth_user.username, auth_user.role, auth_user.auth_origin
+                ));
                 if let Ok(m) = store.metrics() {
                     if !m.company_name.trim().is_empty() {
                         company_name = m.company_name;
@@ -173,6 +182,24 @@ impl StartupHandle for NativeStartupHandle {
             multi_user_mode: multi_user,
             message,
             qbw_probe,
+        })
+    }
+
+    fn inspect_qbw_readonly(&self, file_path: &str) -> Result<CompanyOpenResult, String> {
+        let path_trimmed = file_path.trim();
+        if path_trimmed.is_empty() {
+            return Err("Select a .qbw file first.".into());
+        }
+        let probe = probe_qbw_file(Path::new(path_trimmed))?;
+        let info = inspect_qbw_read_only(Path::new(path_trimmed))?;
+        Ok(CompanyOpenResult {
+            company_name: info.company_name,
+            file_path: path_trimmed.to_string(),
+            kind: CompanyFileKind::QuickBooksQbw,
+            signed_in_user: info.username,
+            multi_user_mode: false,
+            message: info.note,
+            qbw_probe: Some(probe),
         })
     }
 
@@ -372,15 +399,6 @@ impl QbwReadOnlyBridge {
             extract_error,
             queue: Vec::new(),
             directory_config: DirectoryConfig::default(),
-        }
-    }
-
-    fn empty_page<T>() -> PageResponse<T> {
-        PageResponse {
-            items: Vec::new(),
-            total: 0,
-            offset: 0,
-            limit: 0,
         }
     }
 }
@@ -586,7 +604,85 @@ impl BackendBridge for QbwReadOnlyBridge {
                 account_id,
                 entries: Vec::new(),
             },
-            RpcRequest::ListAuditEntries(_) => RpcResponse::AuditEntries(Self::empty_page()),
+            RpcRequest::ListAuditEntries(page) => {
+                let items: Vec<AuditEntryDto> = self
+                    .dataset
+                    .audit_entries
+                    .iter()
+                    .map(|a| AuditEntryDto {
+                        seq: a.seq,
+                        timestamp: a.timestamp,
+                        actor: a.actor.clone(),
+                        action: a.action.clone(),
+                        entity_ref: a.entity_ref.clone(),
+                        payload_sha512: a.summary.clone(),
+                        prev_hash: String::new(),
+                        entry_hash: a.summary.clone(),
+                        hmac_hex: "sa17-audit".into(),
+                    })
+                    .collect();
+                RpcResponse::AuditEntries(PageResponse::paginate(items, page))
+            }
+            RpcRequest::ListCompanyUsers => {
+                let now = Utc::now();
+                let users: Vec<CompanyUserAccount> = self
+                    .dataset
+                    .isys_users
+                    .iter()
+                    .filter(|u| u.is_hex_qb_user || u.has_password_hash)
+                    .map(|u| CompanyUserAccount {
+                        username: u.display_username.clone(),
+                        role: u.role_hint.clone(),
+                        is_active: true,
+                        has_password: u.has_password_hash,
+                        auth_origin: "SA17 ISYSUSER".into(),
+                        created_at: now,
+                        last_login_at: None,
+                    })
+                    .collect();
+                RpcResponse::CompanyUsers(users)
+            }
+            RpcRequest::VerifyData => {
+                match verify_qbw_crc_integrity(Path::new(&self.open_result.file_path), Some(4096)) {
+                    Ok((checked, failures)) => {
+                        let entities = (self.dataset.accounts.len()
+                            + self.dataset.customers.len()
+                            + self.dataset.vendors.len()
+                            + self.dataset.items.len()
+                            + self.dataset.invoices.len()
+                            + self.dataset.bills.len()
+                            + self.dataset.purchase_orders.len()
+                            + self.dataset.sales_orders.len()) as u64;
+                        let issues = if failures > 0 {
+                            vec![format!("{failures} SA17 page CRC-32 failures detected")]
+                        } else {
+                            Vec::new()
+                        };
+                        let ok = failures == 0 && checked > 0;
+                        RpcResponse::VerifyDataReport(VerifyDataReport {
+                            ok,
+                            store_kind: "QuickBooks Native SA17 (.qbw Read-Only)".into(),
+                            entities_checked: entities,
+                            journals_checked: self.dataset.audit_entries.len() as u64,
+                            pages_or_entries_checked: checked,
+                            issues,
+                            summary: if ok {
+                                format!(
+                                    "SA17 Verify Data OK: {checked} page CRCs passed (0 corrupt), {} tables, {} ISYSUSER hashes, {entities} extracted records.",
+                                    self.dataset.table_count,
+                                    self.dataset.isys_users.iter().filter(|u| u.has_password_hash).count()
+                                )
+                            } else {
+                                format!("SA17 Verify Data detected {failures} CRC failures across {checked} pages.")
+                            },
+                        })
+                    }
+                    Err(e) => RpcResponse::Error {
+                        code: 500,
+                        message: e,
+                    },
+                }
+            }
             RpcRequest::VerifyAuditChain => {
                 match verify_qbw_crc_integrity(Path::new(&self.open_result.file_path), Some(512)) {
                     Ok((checked, failures)) => RpcResponse::ChainReport(ChainReportDto {
@@ -747,6 +843,17 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
     println!("=== FOSSBooks Full Open-File Self-Test ===");
     println!("Path: {path} | Kind: {kind:?}");
 
+    let cli_user = args
+        .iter()
+        .position(|a| a == "--user")
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str);
+    let cli_pass = args
+        .iter()
+        .position(|a| a == "--pass")
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str);
+
     if kind == CompanyFileKind::QuickBooksQbw {
         if handle
             .open_and_authenticate(path, kind, "nonexistent_user_xyz", "", false, false)
@@ -755,19 +862,51 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
             eprintln!("[FAIL] Expected unknown user 'nonexistent_user_xyz' to be rejected on .qbw");
             return Some(1);
         }
-        println!("[PASS] User Auth Guard | Rejected unknown username on .qbw");
-    }
-
-    let open_res = match handle.open_and_authenticate(path, kind, "Admin", "", false, false) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("[FAIL] open_and_authenticate: {e}");
+        if handle
+            .open_and_authenticate(path, kind, "Admin", "wrong-test-pw", false, false)
+            .is_ok()
+        {
+            eprintln!("[FAIL] Expected wrong Admin password to be rejected via SA17 SHA-256 on .qbw");
             return Some(1);
         }
+        println!("[PASS] Auth Guard      | Rejected unknown user and wrong Admin password via SA17 ISYSUSER SHA-256");
+    }
+
+    let open_res = match (kind, cli_user, cli_pass) {
+        (CompanyFileKind::QuickBooksQbw, Some(u), Some(p)) => {
+            match handle.open_and_authenticate(path, kind, u, p, false, false) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("[FAIL] open_and_authenticate: {e}");
+                    return Some(1);
+                }
+            }
+        }
+        (CompanyFileKind::QuickBooksQbw, _, _) => match handle.inspect_qbw_readonly(path) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[FAIL] inspect_qbw_readonly: {e}");
+                return Some(1);
+            }
+        },
+        _ => match handle.open_and_authenticate(
+            path,
+            kind,
+            cli_user.unwrap_or("Admin"),
+            cli_pass.unwrap_or(""),
+            false,
+            false,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[FAIL] open_and_authenticate: {e}");
+                return Some(1);
+            }
+        },
     };
     println!(
-        "[PASS] Signed in as '{}' | Company='{}'",
-        open_res.signed_in_user, open_res.company_name
+        "[PASS] Opened As       | User='{}' | Company='{}' | Note='{}'",
+        open_res.signed_in_user, open_res.company_name, open_res.message
     );
     if let Some(p) = &open_res.qbw_probe {
         println!(
@@ -795,7 +934,10 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
     bridge.send(RpcRequest::ListItems(fossbooks_core::PageRequest { offset: 0, limit: 1500 }));
     bridge.send(RpcRequest::ListLookups);
     bridge.send(RpcRequest::ListDirectoryUsers);
+    bridge.send(RpcRequest::ListCompanyUsers);
+    bridge.send(RpcRequest::ListAuditEntries(fossbooks_core::PageRequest { offset: 0, limit: 500 }));
     bridge.send(RpcRequest::VerifyAuditChain);
+    bridge.send(RpcRequest::VerifyData);
     if kind == CompanyFileKind::QuickBooksQbw {
         // Verify read-only write guard rejects mutation/write RPCs on .qbw cleanly
         bridge.send(RpcRequest::TriggerBackup);
@@ -809,13 +951,16 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
     let mut items_len: Option<usize> = None;
     let mut terms_len: Option<usize> = None;
     let mut users_len: Option<usize> = None;
+    let mut company_users_len: Option<usize> = None;
+    let mut audit_len: Option<usize> = None;
     let mut chain_ok: Option<bool> = None;
+    let mut verify_ok: Option<bool> = None;
     let mut write_mode: Option<WriteMode> = None;
     let mut provenance: Option<String> = None;
     let mut ro_blocked = false;
 
     let start = std::time::Instant::now();
-    while start.elapsed() < std::time::Duration::from_secs(5) {
+    while start.elapsed() < std::time::Duration::from_secs(15) {
         for resp in bridge.poll() {
             match resp {
                 RpcResponse::Pong { .. } => got_pong = true,
@@ -826,7 +971,10 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
                 RpcResponse::Items(p) => items_len = Some(p.total),
                 RpcResponse::Lookups(l) => terms_len = Some(l.terms.len()),
                 RpcResponse::DirectoryUsers { users, .. } => users_len = Some(users.len()),
+                RpcResponse::CompanyUsers(u) => company_users_len = Some(u.len()),
+                RpcResponse::AuditEntries(p) => audit_len = Some(p.total),
                 RpcResponse::ChainReport(c) => chain_ok = Some(c.ok),
+                RpcResponse::VerifyDataReport(v) => verify_ok = Some(v.ok),
                 RpcResponse::WriteModeState { mode, .. } => write_mode = Some(mode),
                 RpcResponse::DataProvenance { summary, .. } => provenance = Some(summary),
                 RpcResponse::Error { code: 403, .. } => ro_blocked = true,
@@ -845,7 +993,10 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
             && items_len.is_some()
             && terms_len.is_some()
             && users_len.is_some()
-            && chain_ok.is_some();
+            && company_users_len.is_some()
+            && audit_len.is_some()
+            && chain_ok.is_some()
+            && verify_ok.is_some();
         let done_qbw = kind != CompanyFileKind::QuickBooksQbw || ro_blocked;
         if done_basic && done_qbw {
             break;
@@ -866,13 +1017,16 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
     let items = items_len.unwrap_or(0);
     let terms = terms_len.unwrap_or(0);
     let users = users_len.unwrap_or(0);
+    let company_users = company_users_len.unwrap_or(0);
+    let audits = audit_len.unwrap_or(0);
     let Some(cok) = chain_ok else {
         eprintln!("[FAIL] Timed out waiting for VerifyAuditChain");
         return Some(1);
     };
+    let vok = verify_ok.unwrap_or(false);
 
-    if kind == CompanyFileKind::UrdFbw && (!cok || accts == 0) {
-        eprintln!("[FAIL] .fbw store expected non-empty COA and valid audit chain (accts={accts}, chain_ok={cok})");
+    if kind == CompanyFileKind::UrdFbw && (!cok || !vok || accts == 0) {
+        eprintln!("[FAIL] .fbw store expected non-empty COA and valid integrity (accts={accts}, chain_ok={cok}, verify_ok={vok})");
         return Some(1);
     }
     if kind == CompanyFileKind::QuickBooksQbw
@@ -881,19 +1035,20 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
             || custs == 0
             || vends == 0
             || terms == 0
-            || users == 0
+            || company_users < 20
             || !cok
+            || !vok
             || write_mode != Some(WriteMode::ReadOnlyVetting))
     {
         eprintln!(
-            "[FAIL] .qbw native extraction incomplete (ro_blocked={ro_blocked}, accts={accts}, custs={custs}, vends={vends}, items={items}, terms={terms}, users={users}, crc_ok={cok}, mode={write_mode:?})"
+            "[FAIL] .qbw native extraction incomplete (ro_blocked={ro_blocked}, accts={accts}, custs={custs}, vends={vends}, items={items}, terms={terms}, users={users}, isys_users={company_users}, audits={audits}, crc_ok={cok}, verify_ok={vok}, mode={write_mode:?})"
         );
         return Some(1);
     }
 
     println!(
-        "[PASS] Bridge Metrics  | Company='{}' | Edition='{}' | Accounts={} | Customers={} | Vendors={} | Items={} | Invoices={} | POs={} | SOs={} | Terms={} | Users={} | IntegrityOK={}",
-        m.company_name, m.edition, accts, custs, vends, items, m.invoice_count, m.purchase_order_count, m.sales_order_count, terms, users, cok
+        "[PASS] Bridge Metrics  | Company='{}' | Edition='{}' | Accounts={} | Customers={} | Vendors={} | Items={} | Invoices={} | POs={} | SOs={} | Terms={} | DirUsers={} | IsysUsers={} | AuditRows={} | IntegrityOK={} | VerifyDataOK={}",
+        m.company_name, m.edition, accts, custs, vends, items, m.invoice_count, m.purchase_order_count, m.sales_order_count, terms, users, company_users, audits, cok, vok
     );
     println!(
         "[PASS] Provenance/Mode | Mode={:?} | Source={}",

@@ -34,12 +34,19 @@ pub fn render_server_audit(
                     if ui.button("Create Sealed Backup").clicked() {
                         bridge.send(RpcRequest::TriggerBackup);
                     }
+                    if ui.button("Rebuild Data").clicked() {
+                        bridge.send(RpcRequest::RebuildData);
+                    }
+                    if ui.button("Verify Data").clicked() {
+                        bridge.send(RpcRequest::VerifyData);
+                    }
                     if ui.button("Verify SHA-512 Chain").clicked() {
                         bridge.send(RpcRequest::VerifyAuditChain);
                     }
                     if ui.button("Refresh All").clicked() {
                         bridge.send(RpcRequest::ListSessions);
                         bridge.send(RpcRequest::ListAuditEntries(Default::default()));
+                        bridge.send(RpcRequest::ListCompanyUsers);
                         bridge.send(RpcRequest::GetMetrics);
                     }
                 });
@@ -212,6 +219,56 @@ pub fn render_server_audit(
                         .color(pal.green_dark),
                     );
                 }
+                if let Some(ver) = &snap.last_verify {
+                    let vcol = if ver.ok { pal.green_dark } else { pal.danger_red };
+                    ui.label(RichText::new(&ver.summary).small().strong().color(vcol));
+                }
+                if let Some(reb) = &snap.last_rebuild {
+                    let rcol = if reb.ok { pal.green_dark } else { pal.danger_red };
+                    ui.label(RichText::new(&reb.summary).small().color(rcol));
+                }
+                if let Some(rest) = &snap.last_restore {
+                    let scol = if rest.ok { pal.green_dark } else { pal.danger_red };
+                    ui.label(RichText::new(&rest.summary).small().color(scol));
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.strong(RichText::new("Restore Sealed Backup (.fbwbak -> .fbw)").color(pal.domain_title));
+                let bak_in_id = egui::Id::new("restore_bak_src");
+                let bak_out_id = egui::Id::new("restore_bak_dst");
+                let mut bak_src: String = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<String>(bak_in_id))
+                    .unwrap_or_default();
+                let mut bak_dst: String = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<String>(bak_out_id))
+                    .unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut bak_src)
+                            .hint_text("Source .fbwbak path")
+                            .desired_width(175.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut bak_dst)
+                            .hint_text("Target .fbw path")
+                            .desired_width(175.0),
+                    );
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(bak_in_id, bak_src.clone());
+                        d.insert_temp(bak_out_id, bak_dst.clone());
+                    });
+                    if ui.button("Restore...").clicked()
+                        && !bak_src.trim().is_empty()
+                        && !bak_dst.trim().is_empty()
+                    {
+                        bridge.send(RpcRequest::RestoreBackup {
+                            backup_path: bak_src.trim().to_string(),
+                            target_path: bak_dst.trim().to_string(),
+                        });
+                    }
+                });
                 ui.add_space(6.0);
                 ui.separator();
                 ui.strong(RichText::new("Condense Data (Archive Prior Closed Transactions)").color(pal.domain_title));
@@ -394,7 +451,122 @@ pub fn render_server_audit(
         .corner_radius(CornerRadius::same(5))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
-            ui.strong(RichText::new("SHA-512 Hash-Chained Audit Ledger").color(pal.domain_title));
+            ui.horizontal(|ui| {
+                ui.strong(
+                    RichText::new(format!(
+                        "Company Users & Login Parity ({})",
+                        snap.company_users.len()
+                    ))
+                    .color(pal.domain_title),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Reload Users").clicked() {
+                        bridge.send(RpcRequest::ListCompanyUsers);
+                    }
+                });
+            });
+            ui.separator();
+            let u_name_id = egui::Id::new("co_user_name");
+            let u_role_id = egui::Id::new("co_user_role");
+            let u_pass_id = egui::Id::new("co_user_pass");
+            let mut u_name: String = ui
+                .ctx()
+                .data(|d| d.get_temp::<String>(u_name_id))
+                .unwrap_or_default();
+            let mut u_role: String = ui
+                .ctx()
+                .data(|d| d.get_temp::<String>(u_role_id))
+                .unwrap_or_else(|| "QuickBooks User".to_string());
+            let mut u_pass: String = ui
+                .ctx()
+                .data(|d| d.get_temp::<String>(u_pass_id))
+                .unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut u_name)
+                        .hint_text("Username")
+                        .desired_width(130.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut u_role)
+                        .hint_text("Role")
+                        .desired_width(150.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut u_pass)
+                        .password(true)
+                        .hint_text("Set/Change Password")
+                        .desired_width(160.0),
+                );
+                if ui.button("Save User / Password").clicked() && !u_name.trim().is_empty() {
+                    let pw_opt = if u_pass.is_empty() {
+                        None
+                    } else {
+                        Some(u_pass.clone())
+                    };
+                    bridge.send(RpcRequest::SaveCompanyUser {
+                        username: u_name.trim().to_string(),
+                        role: u_role.trim().to_string(),
+                        password: pw_opt,
+                        is_active: true,
+                    });
+                    u_pass.clear();
+                }
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(u_name_id, u_name.clone());
+                    d.insert_temp(u_role_id, u_role.clone());
+                    d.insert_temp(u_pass_id, u_pass.clone());
+                });
+            });
+            ui.add_space(4.0);
+            if snap.company_users.is_empty() {
+                ui.label(
+                    RichText::new("No company login accounts loaded yet. Click Reload Users.")
+                        .small()
+                        .color(pal.text_muted),
+                );
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("company_users_scroll")
+                    .max_height(130.0)
+                    .show(ui, |ui| {
+                        for u in &snap.company_users {
+                            ui.horizontal(|ui| {
+                                ui.strong(&u.username);
+                                ui.label(RichText::new(&u.role).small().color(pal.text_muted));
+                                ui.monospace(
+                                    RichText::new(if u.has_password {
+                                        "SHA-256 Hash Set"
+                                    } else {
+                                        "No Password"
+                                    })
+                                    .small()
+                                    .color(if u.has_password {
+                                        pal.green_dark
+                                    } else {
+                                        pal.warn_amber
+                                    }),
+                                );
+                                ui.label(RichText::new(&u.auth_origin).small().color(pal.blue_accent));
+                                if ui.small_button("Delete").clicked() {
+                                    bridge.send(RpcRequest::DeleteCompanyUser {
+                                        username: u.username.clone(),
+                                    });
+                                }
+                            });
+                        }
+                    });
+            }
+        });
+
+    ui.add_space(8.0);
+    egui::Frame::NONE
+        .fill(pal.card_bg)
+        .stroke(Stroke::new(1.0_f32, pal.domain_border))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.strong(RichText::new("SHA-512 Hash-Chained Audit Ledger / SA17 Audit Trail").color(pal.domain_title));
             ui.separator();
             TableBuilder::new(ui)
                 .id_salt("audit_chain_tbl")

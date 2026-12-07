@@ -1795,6 +1795,90 @@ impl LiveWorker {
                     Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
                 }
             }
+            RpcRequest::VerifyData => match self
+                .ensure_urd_store()
+                .and_then(|s| s.verify_data_full().map_err(|e| e.to_string()))
+            {
+                Ok(rep) => vec![RpcResponse::VerifyDataReport(rep)],
+                Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
+            },
+            RpcRequest::RebuildData => {
+                if self.write_mode == WriteMode::ReadOnlyVetting {
+                    return vec![self.blocked_write_error("RebuildData")];
+                }
+                let Some(root) = urd_primary_dir() else {
+                    return vec![RpcResponse::Error { code: 500, message: "LOCALAPPDATA unset".into() }];
+                };
+                let bdir = root.join("backup");
+                let actor = self.actor.clone();
+                match self
+                    .ensure_urd_store()
+                    .and_then(|s| s.rebuild_data_full(&bdir, &actor).map_err(|e| e.to_string()))
+                {
+                    Ok(rep) => vec![RpcResponse::RebuildDataReport(rep)],
+                    Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
+                }
+            }
+            RpcRequest::RestoreBackup {
+                backup_path,
+                target_path,
+            } => {
+                if self.write_mode == WriteMode::ReadOnlyVetting {
+                    return vec![self.blocked_write_error("RestoreBackup")];
+                }
+                let actor = self.actor.clone();
+                match self.ensure_urd_store().and_then(|s| {
+                    s.restore_backup_with_current_keys(
+                        std::path::Path::new(backup_path.trim()),
+                        std::path::Path::new(target_path.trim()),
+                        &actor,
+                    )
+                    .map_err(|e| e.to_string())
+                }) {
+                    Ok(rep) => vec![RpcResponse::RestoreReport(rep)],
+                    Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
+                }
+            }
+            RpcRequest::ListCompanyUsers => match self
+                .ensure_urd_store()
+                .and_then(|s| s.list_company_users().map_err(|e| e.to_string()))
+            {
+                Ok(users) => vec![RpcResponse::CompanyUsers(users)],
+                Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
+            },
+            RpcRequest::SaveCompanyUser {
+                username,
+                role,
+                password,
+                is_active,
+            } => {
+                if self.write_mode == WriteMode::ReadOnlyVetting {
+                    return vec![self.blocked_write_error("SaveCompanyUser")];
+                }
+                let actor = self.actor.clone();
+                match self.ensure_urd_store().and_then(|s| {
+                    s.upsert_company_user(&username, &role, password.as_deref(), is_active, &actor)
+                        .map_err(|e| e.to_string())?;
+                    s.list_company_users().map_err(|e| e.to_string())
+                }) {
+                    Ok(users) => vec![RpcResponse::CompanyUsers(users)],
+                    Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
+                }
+            }
+            RpcRequest::DeleteCompanyUser { username } => {
+                if self.write_mode == WriteMode::ReadOnlyVetting {
+                    return vec![self.blocked_write_error("DeleteCompanyUser")];
+                }
+                let actor = self.actor.clone();
+                match self.ensure_urd_store().and_then(|s| {
+                    s.delete_company_user(&username, &actor)
+                        .map_err(|e| e.to_string())?;
+                    s.list_company_users().map_err(|e| e.to_string())
+                }) {
+                    Ok(users) => vec![RpcResponse::CompanyUsers(users)],
+                    Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
+                }
+            }
             RpcRequest::CondenseData { cutoff_date } => {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("CondenseData")];

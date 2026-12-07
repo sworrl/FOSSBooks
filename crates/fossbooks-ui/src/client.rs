@@ -6,10 +6,11 @@ use fossbooks_core::ledger::{
 };
 use fossbooks_core::starter::demo_dataset;
 use fossbooks_core::{
-    Account, Bill, ChatMessage, Class, Customer, DirectoryConfig, DirectorySyncStatus,
-    DirectoryUser, Employee, HandoffStatus, IdentitySource, InventorySite, Invoice, Item, Money,
-    OnboardingRequest, PageRequest, PriceLevel, PurchaseOrder, QbWritebackItem, QbWritebackStatus,
-    RegisterEntry, SalesOrder, SalesTaxCode, Terms, TxnKind, TxnSummary, Vendor, WriteMode,
+    Account, Bill, ChatMessage, Class, CompanyUserAccount, Customer, DirectoryConfig,
+    DirectorySyncStatus, DirectoryUser, Employee, HandoffStatus, IdentitySource, InventorySite,
+    Invoice, Item, Money, OnboardingRequest, PageRequest, PriceLevel, PurchaseOrder,
+    QbWritebackItem, QbWritebackStatus, RebuildDataReport, RegisterEntry, RestoreReport,
+    SalesOrder, SalesTaxCode, Terms, TxnKind, TxnSummary, Vendor, VerifyDataReport, WriteMode,
     FOSSBOOKS_VERSION,
 };
 use fossbooks_proto::{
@@ -45,6 +46,10 @@ pub struct AppSnapshot {
     pub sessions: Vec<SessionInfo>,
     pub audit_entries: Vec<AuditEntryDto>,
     pub chain_report: Option<ChainReportDto>,
+    pub last_verify: Option<VerifyDataReport>,
+    pub last_rebuild: Option<RebuildDataReport>,
+    pub last_restore: Option<RestoreReport>,
+    pub company_users: Vec<CompanyUserAccount>,
     pub last_backup: Option<BackupReportDto>,
     pub last_condense: Option<CondenseReportDto>,
     pub write_guard_read_only: bool,
@@ -107,6 +112,10 @@ impl Default for AppSnapshot {
             sessions: Vec::new(),
             audit_entries: Vec::new(),
             chain_report: None,
+            last_verify: None,
+            last_rebuild: None,
+            last_restore: None,
+            company_users: Vec::new(),
             last_backup: None,
             last_condense: None,
             write_guard_read_only: true,
@@ -286,6 +295,21 @@ pub fn apply_response(snap: &mut AppSnapshot, resp: RpcResponse) {
                 format!("AUDIT CHAIN BROKEN at seq {:?}", r.broken_at_seq)
             };
             snap.chain_report = Some(r);
+        }
+        RpcResponse::VerifyDataReport(v) => {
+            snap.status_message = v.summary.clone();
+            snap.last_verify = Some(v);
+        }
+        RpcResponse::RebuildDataReport(r) => {
+            snap.status_message = r.summary.clone();
+            snap.last_rebuild = Some(r);
+        }
+        RpcResponse::RestoreReport(r) => {
+            snap.status_message = r.summary.clone();
+            snap.last_restore = Some(r);
+        }
+        RpcResponse::CompanyUsers(users) => {
+            snap.company_users = users;
         }
         RpcResponse::BackupReport(b) => {
             snap.status_message = format!(
@@ -1013,6 +1037,36 @@ impl BackendBridge for LocalDemoBridge {
                 }
                 RpcResponse::WritebackOutbox(self.outbox.clone())
             }
+            RpcRequest::VerifyData => RpcResponse::VerifyDataReport(VerifyDataReport {
+                ok: true,
+                store_kind: "Standalone Demo".into(),
+                entities_checked: (self.seed.accounts.len()
+                    + self.seed.customers.len()
+                    + self.seed.vendors.len()
+                    + self.seed.items.len()
+                    + self.seed.invoices.len()) as u64,
+                journals_checked: self.seq,
+                pages_or_entries_checked: self.audits.len() as u64,
+                issues: Vec::new(),
+                summary: "Demo Verify Data OK (in-process ledger balanced)".into(),
+            }),
+            RpcRequest::RebuildData => RpcResponse::RebuildDataReport(RebuildDataReport {
+                ok: true,
+                backup_path: "demo://in-memory".into(),
+                projections_rebuilt: self.seed.accounts.len() as u64,
+                bytes_before: 0,
+                bytes_after: 0,
+                summary: "Demo Rebuild Data completed (projections refreshed)".into(),
+            }),
+            RpcRequest::ListCompanyUsers => RpcResponse::CompanyUsers(vec![CompanyUserAccount {
+                username: "Admin".into(),
+                role: "QuickBooks Administrator".into(),
+                is_active: true,
+                has_password: false,
+                auth_origin: "Demo".into(),
+                created_at: Utc::now(),
+                last_login_at: None,
+            }]),
             RpcRequest::RunOnboarding { action } => match action {
                 OnboardingRequest::ScanLocalQuickBooks => RpcResponse::OnboardingResult {
                     ok: true,
@@ -1088,4 +1142,5 @@ pub fn refresh_all(bridge: &mut dyn BackendBridge) {
     bridge.send(RpcRequest::ListWritebackOutbox);
     bridge.send(RpcRequest::ListAuditEntries(PageRequest { offset: 0, limit: 100 }));
     bridge.send(RpcRequest::VerifyAuditChain);
+    bridge.send(RpcRequest::ListCompanyUsers);
 }

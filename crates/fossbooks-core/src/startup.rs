@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -108,4 +109,46 @@ pub struct CompanyOpenResult {
     pub multi_user_mode: bool,
     pub message: String,
     pub qbw_probe: Option<QbwHeaderProbe>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompanyUserAccount {
+    pub username: String,
+    pub role: String,
+    pub is_active: bool,
+    pub has_password: bool,
+    pub auth_origin: String,
+    pub created_at: DateTime<Utc>,
+    pub last_login_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyDataReport {
+    pub ok: bool,
+    pub store_kind: String,
+    pub entities_checked: u64,
+    pub journals_checked: u64,
+    pub pages_or_entries_checked: u64,
+    pub issues: Vec<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RebuildDataReport {
+    pub ok: bool,
+    pub backup_path: String,
+    pub projections_rebuilt: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreReport {
+    pub ok: bool,
+    pub source_backup: String,
+    pub target_path: String,
+    pub entities_restored: u64,
+    pub audit_entries: u64,
+    pub summary: String,
 }

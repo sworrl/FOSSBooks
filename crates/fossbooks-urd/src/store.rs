@@ -1,6 +1,7 @@
 use crate::crypto::{open_xchacha20, seal_xchacha20, sha512_hex, DerivedKeys};
 use crate::error::UrdError;
 use crate::masterkey::free_space_bytes;
+use crate::sa17_cipher::{encode_qb_username, pack_sa17_password_blob, verify_sa17_password};
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -12,10 +13,11 @@ use fossbooks_core::ledger::{
 };
 use fossbooks_core::starter::CompanySeed;
 use fossbooks_core::{
-    Account, Bill, BillPayment, BuildAssembly, CheckTxn, Class, Customer, DepositTxn, Employee,
-    InventoryAdjustment, InventorySite, Invoice, Item, ItemKind, JournalEntry, Money, PageRequest,
-    PageResponse, PriceLevel, PurchaseOrder, ReceivePayment, RegisterEntry, SalesOrder,
-    SalesTaxCode, Terms, TxnKind, TxnSummary, Vendor,
+    Account, Bill, BillPayment, BuildAssembly, CheckTxn, Class, CompanyUserAccount, Customer,
+    DepositTxn, Employee, InventoryAdjustment, InventorySite, Invoice, Item, ItemKind,
+    JournalEntry, Money, PageRequest, PageResponse, PriceLevel, PurchaseOrder, RebuildDataReport,
+    ReceivePayment, RegisterEntry, RestoreReport, SalesOrder, SalesTaxCode, Terms, TxnKind,
+    TxnSummary, Vendor, VerifyDataReport,
 };
 use hmac::{Hmac, Mac};
 use redb::{Database, ReadableTable, TableDefinition};
@@ -116,6 +118,32 @@ struct BackupSnapshot {
     entities: Vec<(String, Vec<u8>)>,
     journals: Vec<(u64, Vec<u8>)>,
     audits: Vec<AuditEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredCompanyUser {
+    username: String,
+    db_username: String,
+    role: String,
+    is_active: bool,
+    sa17_password_blob_hex: Option<String>,
+    auth_origin: String,
+    created_at: DateTime<Utc>,
+    last_login_at: Option<DateTime<Utc>>,
+}
+
+impl StoredCompanyUser {
+    fn to_public(&self) -> CompanyUserAccount {
+        CompanyUserAccount {
+            username: self.username.clone(),
+            role: self.role.clone(),
+            is_active: self.is_active,
+            has_password: self.sa17_password_blob_hex.is_some(),
+            auth_origin: self.auth_origin.clone(),
+            created_at: self.created_at,
+            last_login_at: self.last_login_at,
+        }
+    }
 }
 
 pub struct UrdStore {
@@ -1544,6 +1572,26 @@ impl UrdStore {
             for so in &ds.sales_orders {
                 self.put_encrypted(&mut entities, &format!("so:{}", so.header.txn_id), so)?;
             }
+            for u in &ds.isys_users {
+                if !u.is_hex_qb_user {
+                    continue;
+                }
+                let rec = StoredCompanyUser {
+                    username: u.display_username.clone(),
+                    db_username: u.db_username.clone(),
+                    role: u.role_hint.clone(),
+                    is_active: true,
+                    sa17_password_blob_hex: u.password_blob.map(hex::encode),
+                    auth_origin: "Migrated QBW ISYSUSER".into(),
+                    created_at: Utc::now(),
+                    last_login_at: None,
+                };
+                self.put_encrypted(
+                    &mut entities,
+                    &format!("user:{}", u.display_username.to_ascii_lowercase()),
+                    &rec,
+                )?;
+            }
 
             let summary_raw = serde_json::to_vec(&(
                 ds.accounts.len(),
@@ -1873,13 +1921,11 @@ impl UrdStore {
             let seed_inv_count = self.scan_prefix::<Invoice>(&entities, "inv:")?.len();
             let _ = seed_inv_count;
 
-            // Rebuild customer balances from invoices minus payments
-            let mut cust_bals: BTreeMap<String, i64> = BTreeMap::new();
+            // Rebuild customer balance projection from primary Customer entities (which track opening + invoice + payment balances)
             for c in self.scan_prefix::<Customer>(&entities, "cust:")? {
-                cust_bals.insert(c.list_id.clone(), 0);
+                cust_idx.insert(c.list_id.as_str(), c.balance.cents())?;
             }
             for inv in self.scan_prefix::<Invoice>(&entities, "inv:")? {
-                *cust_bals.entry(inv.header.entity_id.clone()).or_insert(0) += inv.balance_remaining.cents();
                 write_cust_txn_idx(
                     &mut cust_txns,
                     &TxnSummary {
@@ -1938,9 +1984,6 @@ impl UrdStore {
                         due_date: None,
                     },
                 )?;
-            }
-            for (cid, bal) in &cust_bals {
-                cust_idx.insert(cid.as_str(), *bal)?;
             }
             for it in self.scan_prefix::<Item>(&entities, "item:")? {
                 let sp = serde_json::to_vec(&StockProjection {
@@ -2044,6 +2087,501 @@ impl UrdStore {
             entity_count,
             audit_seq,
             verified_decrypt: true,
+        })
+    }
+
+    pub fn list_company_users(&self) -> Result<Vec<CompanyUserAccount>, UrdError> {
+        let rtx = self.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        let rows: Vec<StoredCompanyUser> = self.scan_prefix(&entities, "user:")?;
+        Ok(rows.into_iter().map(|u| u.to_public()).collect())
+    }
+
+    /// Creates or updates a company login user in `.fbw` using SA17-compatible 37-byte SHA-256 hashes.
+    /// Passing `new_password = Some("")` clears the password; `None` preserves an existing password hash.
+    pub fn upsert_company_user(
+        &self,
+        username: &str,
+        role: &str,
+        new_password: Option<&str>,
+        is_active: bool,
+        actor: &str,
+    ) -> Result<CompanyUserAccount, UrdError> {
+        let trimmed = username.trim();
+        if trimmed.is_empty() {
+            return Err(UrdError::Auth("username cannot be empty".into()));
+        }
+        let key = format!("user:{}", trimmed.to_ascii_lowercase());
+        let role_clean = if role.trim().is_empty() {
+            "QuickBooks User".to_string()
+        } else {
+            role.trim().to_string()
+        };
+
+        let _guard = self.write_gate.lock().unwrap();
+        let wtx = self.begin_write()?;
+        let public = {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+
+            let existing: Option<StoredCompanyUser> = self.get_encrypted(&entities, &key)?;
+            let db_username = existing
+                .as_ref()
+                .map(|e| e.db_username.clone())
+                .unwrap_or_else(|| encode_qb_username(trimmed));
+            let sa17_password_blob_hex = match new_password {
+                Some("") => None,
+                Some(pw) => {
+                    let salt: u32 = rand::random();
+                    let blob = pack_sa17_password_blob(&db_username, pw, salt);
+                    Some(hex::encode(blob))
+                }
+                None => existing.as_ref().and_then(|e| e.sa17_password_blob_hex.clone()),
+            };
+            let rec = StoredCompanyUser {
+                username: trimmed.to_string(),
+                db_username,
+                role: role_clean,
+                is_active,
+                sa17_password_blob_hex,
+                auth_origin: existing
+                    .as_ref()
+                    .map(|e| e.auth_origin.clone())
+                    .unwrap_or_else(|| "Urðarbrunnr".into()),
+                created_at: existing
+                    .as_ref()
+                    .map(|e| e.created_at)
+                    .unwrap_or_else(Utc::now),
+                last_login_at: existing.as_ref().and_then(|e| e.last_login_at),
+            };
+            self.put_encrypted(&mut entities, &key, &rec)?;
+            let public = rec.to_public();
+            let audit_bytes = serde_json::to_vec(&public)?;
+            self.append_audit(&mut audit, &mut meta, actor, "USER_SAVED", &key, &audit_bytes)?;
+            public
+        };
+        wtx.commit()?;
+        Ok(public)
+    }
+
+    pub fn delete_company_user(&self, username: &str, actor: &str) -> Result<(), UrdError> {
+        let trimmed = username.trim();
+        let key = format!("user:{}", trimmed.to_ascii_lowercase());
+        let _guard = self.write_gate.lock().unwrap();
+        let wtx = self.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+
+            let users: Vec<StoredCompanyUser> = self.scan_prefix(&entities, "user:")?;
+            let Some(target) = users
+                .iter()
+                .find(|u| u.username.eq_ignore_ascii_case(trimmed))
+            else {
+                return Err(UrdError::NotFound(format!("company user '{trimmed}'")));
+            };
+            let other_active_admin = users.iter().any(|u| {
+                !u.username.eq_ignore_ascii_case(trimmed)
+                    && u.is_active
+                    && (u.username.eq_ignore_ascii_case("Admin")
+                        || u.role.to_ascii_lowercase().contains("admin"))
+            });
+            if (target.username.eq_ignore_ascii_case("Admin")
+                || target.role.to_ascii_lowercase().contains("admin"))
+                && !other_active_admin
+            {
+                return Err(UrdError::Auth(
+                    "Cannot delete the last active administrator account.".into(),
+                ));
+            }
+            entities.remove(key.as_str())?;
+            self.append_audit(
+                &mut audit,
+                &mut meta,
+                actor,
+                "USER_DELETED",
+                &key,
+                trimmed.as_bytes(),
+            )?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn authenticate_user(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<CompanyUserAccount, UrdError> {
+        let trimmed = username.trim();
+        if trimmed.is_empty() {
+            return Err(UrdError::Auth(
+                "Enter your company User Name before signing in.".into(),
+            ));
+        }
+        let key = format!("user:{}", trimmed.to_ascii_lowercase());
+        let _guard = self.write_gate.lock().unwrap();
+        let wtx = self.begin_write()?;
+        let account = {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+
+            let users: Vec<StoredCompanyUser> = self.scan_prefix(&entities, "user:")?;
+            if users.is_empty() {
+                if !trimmed.eq_ignore_ascii_case("Admin") || !password.is_empty() {
+                    return Err(UrdError::Auth(
+                        "Legacy .fbw store has no user directory yet; sign in as 'Admin' with blank password and configure users.".into(),
+                    ));
+                }
+                return Ok(CompanyUserAccount {
+                    username: "Admin".into(),
+                    role: "QuickBooks Administrator".into(),
+                    is_active: true,
+                    has_password: false,
+                    auth_origin: "Legacy Compatibility".into(),
+                    created_at: Utc::now(),
+                    last_login_at: Some(Utc::now()),
+                });
+            }
+
+            let mut matched = users
+                .into_iter()
+                .find(|u| u.username.eq_ignore_ascii_case(trimmed))
+                .ok_or_else(|| {
+                    UrdError::Auth(format!("Invalid username or password for '{trimmed}'."))
+                })?;
+
+            if !matched.is_active {
+                return Err(UrdError::Auth(format!(
+                    "Account '{}' is inactive.",
+                    matched.username
+                )));
+            }
+
+            match &matched.sa17_password_blob_hex {
+                Some(hex_blob) => {
+                    let bytes = hex::decode(hex_blob)
+                        .map_err(|_| UrdError::Crypto("corrupt stored password hash".into()))?;
+                    if !verify_sa17_password(&matched.db_username, password, &bytes) {
+                        return Err(UrdError::Auth(format!(
+                            "Invalid password for '{}'.",
+                            matched.username
+                        )));
+                    }
+                }
+                None => {
+                    if !password.is_empty() {
+                        return Err(UrdError::Auth(format!(
+                            "Invalid password for '{}' (account has no password set).",
+                            matched.username
+                        )));
+                    }
+                }
+            }
+
+            matched.last_login_at = Some(Utc::now());
+            self.put_encrypted(&mut entities, &key, &matched)?;
+            let public = matched.to_public();
+            let raw = serde_json::to_vec(&public)?;
+            self.append_audit(&mut audit, &mut meta, &public.username, "USER_LOGIN", &key, &raw)?;
+            public
+        };
+        wtx.commit()?;
+        Ok(account)
+    }
+
+    /// Runs full QuickBooks Verify Data parity: SHA-512 audit chain, decrypt all entities,
+    /// validate every double-entry journal posting, and cross-check projection tables.
+    pub fn verify_data_full(&self) -> Result<VerifyDataReport, UrdError> {
+        let chain = self.verify_audit_chain()?;
+        let mut issues = Vec::new();
+        if !chain.ok {
+            issues.push(format!(
+                "Audit chain error at seq {:?}: {}",
+                chain.broken_at_seq,
+                chain.reason.unwrap_or_else(|| "mismatch".into())
+            ));
+        }
+
+        let rtx = self.begin_read()?;
+        let ent_tbl = rtx.open_table(ENTITIES)?;
+        let j_tbl = rtx.open_table(JOURNAL_LOG)?;
+        let acct_idx = rtx.open_table(IDX_ACCOUNT_BALANCES)?;
+        let cust_idx = rtx.open_table(IDX_CUSTOMER_BALANCES)?;
+
+        let mut entities_checked = 0u64;
+        let mut accts = Vec::<Account>::new();
+        let mut cust_bals: BTreeMap<String, i64> = BTreeMap::new();
+        for row in ent_tbl.iter()? {
+            let (k, v) = row?;
+            let ks = k.value();
+            match open_xchacha20(&self.keys.data_key, ks.as_bytes(), v.value()) {
+                Ok(plain) => {
+                    entities_checked += 1;
+                    if ks.starts_with("acct:") {
+                        if let Ok(a) = serde_json::from_slice::<Account>(&plain) {
+                            accts.push(a);
+                        } else {
+                            issues.push(format!("Corrupt Account JSON at {ks}"));
+                        }
+                    } else if ks.starts_with("cust:") {
+                        if let Ok(c) = serde_json::from_slice::<Customer>(&plain) {
+                            cust_bals.insert(c.list_id, c.balance.cents());
+                        } else {
+                            issues.push(format!("Corrupt Customer JSON at {ks}"));
+                        }
+                    } else if ks.starts_with("inv:") {
+                        if let Err(e) = serde_json::from_slice::<Invoice>(&plain) {
+                            issues.push(format!("Corrupt Invoice JSON at {ks}: {e}"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    issues.push(format!("Decrypt failed for '{ks}': {e}"));
+                }
+            }
+        }
+
+        let mut journals_checked = 0u64;
+        for row in j_tbl.iter()? {
+            let (k, v) = row?;
+            let seq = k.value();
+            let aad = format!("journal:{seq}");
+            match open_xchacha20(&self.keys.data_key, aad.as_bytes(), v.value()) {
+                Ok(plain) => match serde_json::from_slice::<JournalPosting>(&plain) {
+                    Ok(posting) => {
+                        journals_checked += 1;
+                        if let Err(e) = posting.validate_balanced() {
+                            issues.push(format!("Unbalanced journal #{seq}: {e}"));
+                        }
+                    }
+                    Err(e) => issues.push(format!("Corrupt journal #{seq} JSON: {e}")),
+                },
+                Err(e) => issues.push(format!("Decrypt failed for journal #{seq}: {e}")),
+            }
+        }
+
+        for a in &accts {
+            match acct_idx.get(a.list_id.as_str())? {
+                Some(v) if v.value() == a.balance.cents() => {}
+                Some(v) => issues.push(format!(
+                    "Account index drift for {}: idx={} vs acct={}",
+                    a.name,
+                    v.value(),
+                    a.balance.cents()
+                )),
+                None => issues.push(format!("Missing account index for {}", a.name)),
+            }
+        }
+        for (cid, expected) in &cust_bals {
+            let idx_val = cust_idx.get(cid.as_str())?.map(|v| v.value());
+            if idx_val != Some(*expected) {
+                issues.push(format!(
+                    "Customer AR projection drift for {cid}: idx={idx_val:?} vs expected={expected}"
+                ));
+            }
+        }
+
+        let ok = issues.is_empty();
+        let summary = if ok {
+            format!(
+                "Verify Data OK: {entities_checked} encrypted entities, {journals_checked} balanced journals, {} audit entries checked.",
+                chain.entries_checked
+            )
+        } else {
+            format!(
+                "Verify Data detected {} issue(s) across {entities_checked} entities and {journals_checked} journals.",
+                issues.len()
+            )
+        };
+        Ok(VerifyDataReport {
+            ok,
+            store_kind: "Urðarbrunnr v2 (.fbw)".into(),
+            entities_checked,
+            journals_checked,
+            pages_or_entries_checked: chain.entries_checked,
+            issues,
+            summary,
+        })
+    }
+
+    /// Runs full QuickBooks Rebuild Data parity: sealed pre-rebuild backup, projection rebuild,
+    /// redb page compaction, audited record, and post-rebuild verification.
+    pub fn rebuild_data_full(
+        &self,
+        backup_dir: &Path,
+        actor: &str,
+    ) -> Result<RebuildDataReport, UrdError> {
+        let bytes_before = self
+            .db_path
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let backup_path = if self.db_path.is_some() {
+            fs::create_dir_all(backup_dir)?;
+            let bak = backup_dir.join(format!(
+                "rebuild-pre-{}.fbwbak",
+                Utc::now().format("%Y%m%d-%H%M%S")
+            ));
+            let rep = self.backup_sealed(&bak, 16 * 1024 * 1024)?;
+            rep.path
+        } else {
+            "in-memory".into()
+        };
+
+        self.rebuild_projections()?;
+        {
+            let _guard = self.write_gate.lock().unwrap();
+            let wtx = self.begin_write()?;
+            {
+                let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+                let mut meta = wtx.open_table(META)?;
+                self.append_audit(
+                    &mut audit,
+                    &mut meta,
+                    actor,
+                    "REBUILD_DATA",
+                    "store:projections",
+                    backup_path.as_bytes(),
+                )?;
+            }
+            wtx.commit()?;
+            let mut db_mut = self.db.write().unwrap();
+            let _ = db_mut.compact();
+        }
+
+        let verify = self.verify_data_full()?;
+        let bytes_after = self
+            .db_path
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(bytes_before);
+
+        Ok(RebuildDataReport {
+            ok: verify.ok,
+            backup_path,
+            projections_rebuilt: verify.entities_checked,
+            bytes_before,
+            bytes_after,
+            summary: format!(
+                "Rebuild Data completed (verified={}): {} entities ({} -> {} bytes).",
+                verify.ok, verify.entities_checked, bytes_before, bytes_after
+            ),
+        })
+    }
+
+    pub fn restore_backup_with_current_keys(
+        &self,
+        backup_path: &Path,
+        target_path: &Path,
+        actor: &str,
+    ) -> Result<RestoreReport, UrdError> {
+        Self::restore_sealed_backup(backup_path, target_path, self.keys.clone(), actor)
+    }
+
+    pub fn restore_sealed_backup(
+        backup_path: &Path,
+        target_path: &Path,
+        keys: DerivedKeys,
+        actor: &str,
+    ) -> Result<RestoreReport, UrdError> {
+        let disk_bytes = fs::read(backup_path)?;
+        if disk_bytes.len() < BACKUP_MAGIC.len() || &disk_bytes[..8] != BACKUP_MAGIC {
+            return Err(UrdError::Crypto("invalid sealed backup header magic".into()));
+        }
+        let dec_gz = open_xchacha20(&keys.backup_key, BACKUP_MAGIC, &disk_bytes[8..])?;
+        let mut gunzip = GzDecoder::new(dec_gz.as_slice());
+        let mut raw = Vec::new();
+        gunzip.read_to_end(&mut raw)?;
+        let snap: BackupSnapshot = serde_json::from_slice(&raw)?;
+
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = target_path.with_extension("fbw.restore_tmp");
+        let _ = fs::remove_file(&tmp);
+
+        let entity_count = snap.entities.len() as u64;
+        let restored_audits = {
+            let store = UrdStore::open(&tmp, keys)?;
+            let _guard = store.write_gate.lock().unwrap();
+            let wtx = store.begin_write()?;
+            {
+                let mut meta = wtx.open_table(META)?;
+                let mut entities = wtx.open_table(ENTITIES)?;
+                let mut j_tbl = wtx.open_table(JOURNAL_LOG)?;
+                let mut a_tbl = wtx.open_table(AUDIT_CHAIN)?;
+
+                meta.insert("initialized", b"1".as_slice())?;
+                meta.insert("company_name", snap.company_name.as_bytes())?;
+                meta.insert("edition", snap.edition.as_bytes())?;
+
+                for (k, plain) in &snap.entities {
+                    let sealed = seal_xchacha20(&store.keys.data_key, k.as_bytes(), plain)?;
+                    entities.insert(k.as_str(), sealed.as_slice())?;
+                }
+                let mut max_j = 0u64;
+                for (seq, plain) in &snap.journals {
+                    let aad = format!("journal:{seq}");
+                    let sealed = seal_xchacha20(&store.keys.data_key, aad.as_bytes(), plain)?;
+                    j_tbl.insert(*seq, sealed.as_slice())?;
+                    max_j = max_j.max(*seq);
+                }
+                write_u64_meta(&mut meta, "journal_seq", max_j)?;
+
+                for entry in &snap.audits {
+                    let entry_bytes = serde_json::to_vec(entry)?;
+                    a_tbl.insert(entry.seq, entry_bytes.as_slice())?;
+                }
+                if let Some(last) = snap.audits.last() {
+                    write_u64_meta(&mut meta, "audit_seq", last.seq)?;
+                    meta.insert("audit_tail_hash", last.entry_hash.as_bytes())?;
+                }
+                store.append_audit(
+                    &mut a_tbl,
+                    &mut meta,
+                    actor,
+                    "RESTORE_BACKUP",
+                    &backup_path.display().to_string(),
+                    &raw,
+                )?;
+            }
+            wtx.commit()?;
+            drop(_guard);
+            store.rebuild_projections()?;
+            let v = store.verify_data_full()?;
+            if !v.ok {
+                return Err(UrdError::Crypto(format!(
+                    "restored backup failed verification: {}",
+                    v.summary
+                )));
+            }
+            v.pages_or_entries_checked
+        };
+
+        if target_path.exists() {
+            let _ = fs::remove_file(target_path);
+        }
+        fs::rename(&tmp, target_path)?;
+
+        Ok(RestoreReport {
+            ok: true,
+            source_backup: backup_path.display().to_string(),
+            target_path: target_path.display().to_string(),
+            entities_restored: entity_count,
+            audit_entries: restored_audits,
+            summary: format!(
+                "Restored {} entities ({} audit entries) cleanly into '{}'.",
+                entity_count,
+                restored_audits,
+                target_path.display()
+            ),
         })
     }
 
@@ -2354,5 +2892,55 @@ mod tests {
         assert!(remaining_invs.iter().any(|i| i.header.txn_id == "inv-old-open"));
         assert!(remaining_invs.iter().any(|i| i.header.txn_id == "inv-new-closed"));
         assert!(store.verify_audit_chain().unwrap().ok);
+    }
+
+    #[test]
+    fn fbw_user_auth_verify_rebuild_and_restore_roundtrip() {
+        let keys = DerivedKeys::from_passphrase_for_test("full-parity-key").unwrap();
+        let tmp_dir = std::env::temp_dir().join(format!("fb_parity_{}", uuid::Uuid::new_v4()));
+        let db_path = tmp_dir.join("company.fbw");
+        let bak_dir = tmp_dir.join("backups");
+        let restored_path = tmp_dir.join("restored.fbw");
+
+        let store = UrdStore::open(&db_path, keys.clone()).unwrap();
+        let seed = demo_dataset();
+        store.seed_if_empty(&seed, "Admin").unwrap();
+
+        // 1. User creation, SHA-256 auth, wrong password rejection, password change, delete guard
+        let u1 = store
+            .upsert_company_user("Admin", "QuickBooks Administrator", Some("Admin!2026"), true, "setup")
+            .unwrap();
+        assert!(u1.has_password);
+        let u2 = store
+            .upsert_company_user("clerk.demo", "Inventory Clerk", Some("Clerk#99"), true, "Admin")
+            .unwrap();
+        assert!(u2.has_password);
+
+        assert!(store.authenticate_user("Admin", "Admin!2026").is_ok());
+        assert!(store.authenticate_user("admin", "wrong").is_err());
+        assert!(store.authenticate_user("clerk.demo", "Clerk#99").is_ok());
+        assert!(store.authenticate_user("unknown", "Admin!2026").is_err());
+        assert!(store.delete_company_user("Admin", "Admin").is_err());
+
+        // 2. Verify Data & Rebuild Data
+        let ver = store.verify_data_full().unwrap();
+        assert!(ver.ok, "verify issues: {:?}", ver.issues);
+        assert!(ver.entities_checked >= 10);
+
+        let reb = store.rebuild_data_full(&bak_dir, "Admin").unwrap();
+        assert!(reb.ok);
+        assert!(Path::new(&reb.backup_path).exists());
+
+        // 3. Sealed Backup & Restore roundtrip preserving user login & audit chain
+        let bak_path = bak_dir.join("manual.fbwbak");
+        store.backup_sealed(&bak_path, 0).unwrap();
+        drop(store);
+
+        let rest_rep = UrdStore::restore_sealed_backup(&bak_path, &restored_path, keys.clone(), "Admin").unwrap();
+        assert!(rest_rep.ok);
+        let restored_store = UrdStore::open(&restored_path, keys).unwrap();
+        assert!(restored_store.authenticate_user("Admin", "Admin!2026").is_ok());
+        assert!(restored_store.verify_data_full().unwrap().ok);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

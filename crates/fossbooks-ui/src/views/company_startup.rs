@@ -17,6 +17,17 @@ pub trait StartupHandle {
         remember_login: bool,
         multi_user: bool,
     ) -> Result<CompanyOpenResult, String>;
+    fn inspect_qbw_readonly(&self, file_path: &str) -> Result<CompanyOpenResult, String> {
+        Ok(CompanyOpenResult {
+            company_name: infer_company_label(file_path, CompanyFileKind::QuickBooksQbw),
+            file_path: file_path.to_string(),
+            kind: CompanyFileKind::QuickBooksQbw,
+            signed_in_user: "Read-Only Inspector".into(),
+            multi_user_mode: false,
+            message: "Read-only preview inspector (0 bytes written)".into(),
+            qbw_probe: None,
+        })
+    }
     fn remove_recent(&self, file_path: &str) -> Vec<RecentCompanyEntry>;
     fn unseal_saved_password(&self, sealed: &str) -> String;
     fn browse_company_file(&self) -> Option<String>;
@@ -635,10 +646,11 @@ pub fn render_company_startup(
     if state.login_modal_open {
         let mut is_open = true;
         let mut submit_login = false;
+        let mut submit_inspect_ro = false;
         egui::Window::new("Company Login")
             .open(&mut is_open)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size([540.0, 420.0])
+            .fixed_size([540.0, 455.0])
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
@@ -746,7 +758,23 @@ pub fn render_company_startup(
                     "Open company file in Multi-User Mode",
                 );
 
-                ui.add_space(12.0);
+                if !state.status_msg.is_empty() && !state.status_ok {
+                    ui.add_space(6.0);
+                    egui::Frame::NONE
+                        .fill(pal.form_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.danger_red))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(&state.status_msg)
+                                    .small()
+                                    .color(pal.danger_red),
+                            );
+                        });
+                }
+
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui
                         .add(
@@ -758,6 +786,22 @@ pub fn render_company_startup(
                     {
                         submit_login = true;
                     }
+                    if state.pending_entry.kind == CompanyFileKind::QuickBooksQbw {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Inspect Read-Only (No Login)")
+                                        .color(pal.on_accent),
+                                )
+                                .fill(pal.blue_accent)
+                                .min_size(Vec2::new(180.0, 28.0)),
+                            )
+                            .on_hover_text("Inspect SA17 tables read-only without authenticating")
+                            .clicked()
+                        {
+                            submit_inspect_ro = true;
+                        }
+                    }
                     if ui.button("Cancel").clicked() {
                         state.login_modal_open = false;
                     }
@@ -767,7 +811,20 @@ pub fn render_company_startup(
         if !is_open {
             state.login_modal_open = false;
         }
-        if submit_login {
+        if submit_inspect_ro {
+            match startup.inspect_qbw_readonly(&state.pending_entry.file_path) {
+                Ok(res) => {
+                    state.status_msg = res.message.clone();
+                    state.status_ok = true;
+                    state.login_modal_open = false;
+                    action = CompanyStartupAction::OpenedCompany(res);
+                }
+                Err(e) => {
+                    state.status_msg = e;
+                    state.status_ok = false;
+                }
+            }
+        } else if submit_login {
             match startup.open_and_authenticate(
                 &state.pending_entry.file_path,
                 state.pending_entry.kind,

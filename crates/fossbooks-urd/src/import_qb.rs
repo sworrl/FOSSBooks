@@ -147,6 +147,7 @@ pub fn create_fresh_urd_company(
         bills: Vec::new(),
     };
     store.seed_if_empty(&seed, actor)?;
+    let _ = store.upsert_company_user("Admin", "QuickBooks Administrator", Some(""), true, actor);
     let chain = store.verify_audit_chain()?;
 
     Ok(OnboardingSummary {

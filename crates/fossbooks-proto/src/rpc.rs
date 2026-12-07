@@ -1,11 +1,12 @@
 use crate::auth::FjolsvidrHeaders;
 use chrono::{DateTime, Utc};
 use fossbooks_core::{
-    Account, Bill, BillPayment, BuildAssembly, ChatMessage, CheckTxn, Class, Customer,
-    DepositTxn, DirectoryConfig, DirectorySyncStatus, DirectoryUser, Employee, InventoryAdjustment,
-    InventorySite, Invoice, Item, JournalEntry, OnboardingRequest, PageRequest, PageResponse,
-    PriceLevel, PurchaseOrder, QbWritebackItem, ReceivePayment, RegisterEntry, SalesOrder,
-    SalesTaxCode, SharedRecordRef, Terms, TxnSummary, Vendor, WriteMode,
+    Account, Bill, BillPayment, BuildAssembly, ChatMessage, CheckTxn, Class, CompanyUserAccount,
+    Customer, DepositTxn, DirectoryConfig, DirectorySyncStatus, DirectoryUser, Employee,
+    InventoryAdjustment, InventorySite, Invoice, Item, JournalEntry, OnboardingRequest,
+    PageRequest, PageResponse, PriceLevel, PurchaseOrder, QbWritebackItem, RebuildDataReport,
+    ReceivePayment, RegisterEntry, RestoreReport, SalesOrder, SalesTaxCode, SharedRecordRef, Terms,
+    TxnSummary, Vendor, VerifyDataReport, WriteMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -213,6 +214,22 @@ pub enum RpcRequest {
     PostJournalEntry(JournalEntry),
     ListAuditEntries(PageRequest),
     VerifyAuditChain,
+    VerifyData,
+    RebuildData,
+    RestoreBackup {
+        backup_path: String,
+        target_path: String,
+    },
+    ListCompanyUsers,
+    SaveCompanyUser {
+        username: String,
+        role: String,
+        password: Option<String>,
+        is_active: bool,
+    },
+    DeleteCompanyUser {
+        username: String,
+    },
     TriggerBackup,
     CondenseData { cutoff_date: String },
     AcquireLock { record_key: String },
@@ -297,6 +314,10 @@ pub enum RpcResponse {
     JournalPosted(JournalEntry),
     AuditEntries(PageResponse<AuditEntryDto>),
     ChainReport(ChainReportDto),
+    VerifyDataReport(VerifyDataReport),
+    RebuildDataReport(RebuildDataReport),
+    RestoreReport(RestoreReport),
+    CompanyUsers(Vec<CompanyUserAccount>),
     BackupReport(BackupReportDto),
     CondenseReport(CondenseReportDto),
     LockAcquired(RecordLockInfo),

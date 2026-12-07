@@ -781,6 +781,27 @@ impl eframe::App for FossBooksApp {
                             self.bridge.send(RpcRequest::TriggerBackup);
                             ui.close_menu();
                         }
+                        ui.menu_button("Utilities", |ui| {
+                            if ui.button("Verify Data (Full Integrity & CRC)...").clicked() {
+                                self.bridge.send(RpcRequest::VerifyData);
+                                self.open_tab(OpenTab::ServerAudit);
+                                ui.close_menu();
+                            }
+                            if ui.button("Rebuild Data (Backup + Reindex + Compact)...").clicked() {
+                                self.bridge.send(RpcRequest::RebuildData);
+                                self.open_tab(OpenTab::ServerAudit);
+                                ui.close_menu();
+                            }
+                            if ui.button("Condense / Restore Backup...").clicked() {
+                                self.open_tab(OpenTab::ServerAudit);
+                                ui.close_menu();
+                            }
+                            if ui.button("Manage Company Users & Passwords...").clicked() {
+                                self.bridge.send(RpcRequest::ListCompanyUsers);
+                                self.open_tab(OpenTab::ServerAudit);
+                                ui.close_menu();
+                            }
+                        });
                         ui.separator();
                         if ui.button("Server & Read/Write Vetting Guard...").clicked() {
                             self.open_tab(OpenTab::ServerAudit);

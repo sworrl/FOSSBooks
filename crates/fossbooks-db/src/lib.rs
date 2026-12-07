@@ -316,6 +316,47 @@ fn dispatch_blocking(state: &ServerState, actor: &str, req: RpcRequest) -> RpcRe
                 reason: r.reason,
             }))
         }
+        RpcRequest::VerifyData => Ok(RpcResponse::VerifyDataReport(state.store.verify_data_full()?)),
+        RpcRequest::RebuildData => Ok(RpcResponse::RebuildDataReport(
+            state.store.rebuild_data_full(&state.backup_dir, actor)?,
+        )),
+        RpcRequest::RestoreBackup {
+            backup_path,
+            target_path,
+        } => {
+            let r = state.store.restore_backup_with_current_keys(
+                std::path::Path::new(backup_path.trim()),
+                std::path::Path::new(target_path.trim()),
+                actor,
+            )?;
+            Ok(RpcResponse::RestoreReport(r))
+        }
+        RpcRequest::ListCompanyUsers => Ok(RpcResponse::CompanyUsers(
+            state.store.list_company_users()?,
+        )),
+        RpcRequest::SaveCompanyUser {
+            username,
+            role,
+            password,
+            is_active,
+        } => {
+            state.store.upsert_company_user(
+                &username,
+                &role,
+                password.as_deref(),
+                is_active,
+                actor,
+            )?;
+            Ok(RpcResponse::CompanyUsers(
+                state.store.list_company_users()?,
+            ))
+        }
+        RpcRequest::DeleteCompanyUser { username } => {
+            state.store.delete_company_user(&username, actor)?;
+            Ok(RpcResponse::CompanyUsers(
+                state.store.list_company_users()?,
+            ))
+        }
         RpcRequest::TriggerBackup => {
             let name = format!("urdarbrunnr-{}.fbwbak", Utc::now().format("%Y%m%d-%H%M%S"));
             let path = state.backup_dir.join(name);

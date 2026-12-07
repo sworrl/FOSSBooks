@@ -1,3 +1,7 @@
+use crate::sa17_cipher::{
+    decode_qb_username, encode_qb_username, parse_sa17_slotted_rows, verify_raw_page_crc,
+    verify_sa17_password, Sa17HeaderInfo,
+};
 use chrono::{NaiveDate, Utc};
 use fossbooks_core::{
     Account, AccountType, Address, Bill, Class, Customer, DirectoryUser, Employee, IdentitySource,
@@ -11,6 +15,7 @@ use std::path::Path;
 const PAGE_DATA_END: usize = 0xFF0;
 const SYSTABLE_PREFIX: [u8; 4] = [0x05, 0x00, 0x00, 0x00];
 const SYSCOLUMN_TAG: [u8; 8] = [0x01, 0x52, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
+const ISYSUSER_TABLE_ID: u32 = 9;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QbwColumnInfo {
@@ -42,6 +47,8 @@ pub struct QbwCatalogSummary {
     pub columns_by_owner: BTreeMap<u32, Vec<QbwColumnInfo>>,
     /// Map of `table_id` (SA17 `object_id`) -> `(root_page, row_count)` from `ISYSPHYSIDX` (`index_id == 0`).
     pub table_roots: BTreeMap<u32, (u32, u32)>,
+    /// Data pages carrying `table_id == 9` (`ISYSUSER`) discovered during the catalog pass.
+    pub isysuser_pages: Vec<u64>,
 }
 
 impl QbwCatalogSummary {
@@ -65,12 +72,36 @@ pub struct QbwUserSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QbwIsysUser {
+    pub user_id: u32,
+    pub db_username: String,
+    pub display_username: String,
+    pub role_hint: String,
+    pub is_hex_qb_user: bool,
+    pub has_password_hash: bool,
+    #[serde(skip)]
+    pub password_blob: Option<[u8; 37]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QbwAuditRecord {
+    pub seq: u64,
+    pub timestamp: chrono::DateTime<Utc>,
+    pub actor: String,
+    pub action: String,
+    pub entity_ref: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QbwLoginResult {
     pub username: String,
     pub company_name: String,
     pub edition: String,
     pub user_count_in_file: usize,
     pub known_users: Vec<String>,
+    pub password_verified: bool,
+    pub auth_method: String,
     pub note: String,
 }
 
@@ -96,22 +127,35 @@ pub struct QbwExtractedDataset {
     pub purchase_orders: Vec<PurchaseOrder>,
     pub sales_orders: Vec<SalesOrder>,
     pub directory_users: Vec<DirectoryUser>,
+    pub isys_users: Vec<QbwIsysUser>,
+    pub audit_entries: Vec<QbwAuditRecord>,
     pub notes: Vec<String>,
 }
 
-/// Fast de-obfuscated slotted-page reader over `opensqlany::PageStore` without scanning all CRCs on open.
+/// Fast de-obfuscated slotted-page reader using exact SA17 cipher rules with `opensqlany` fallback.
 pub struct FastQbwStore {
     pub store: PageStore,
-    pub model: ApModel,
+    pub sa17: Option<Sa17HeaderInfo>,
+    pub model: Option<ApModel>,
 }
 
 impl FastQbwStore {
     pub fn open_read_only(path: &Path) -> Result<Self, String> {
         let store = PageStore::open(path)
             .map_err(|e| format!("PageStore::open '{}': {e}", path.display()))?;
-        let model = ApModel::learn(&store, &SaReadOptions::lenient())
-            .map_err(|e| format!("ApModel::learn '{}': {e}", path.display()))?;
-        Ok(Self { store, model })
+        let sa17 = store
+            .page(0)
+            .ok()
+            .and_then(|p0| Sa17HeaderInfo::parse(p0.bytes()).ok());
+        let model = if sa17.map(|h| h.is_simple_obfuscation()).unwrap_or(false) {
+            None
+        } else {
+            Some(
+                ApModel::learn(&store, &SaReadOptions::lenient())
+                    .map_err(|e| format!("ApModel::learn '{}': {e}", path.display()))?,
+            )
+        };
+        Ok(Self { store, sa17, model })
     }
 
     pub fn decode_page_bytes(&self, page_no: u64) -> Result<[u8; 4096], String> {
@@ -124,21 +168,31 @@ impl FastQbwStore {
             out.copy_from_slice(page.bytes());
             return Ok(out);
         }
-        let dec = self
-            .model
-            .deobfuscate(&self.store, page_no, &SaReadOptions::lenient())
-            .map_err(|e| format!("deobfuscate page {page_no}: {e}"))?;
-        out.copy_from_slice(dec.bytes());
-        // Fix opensqlany Histogram-shifted sparse pages where the zero-word prelude decodes to a non-zero constant byte.
-        if dec.confidence() == opensqlany::Confidence::Unverified
-            && out[0] != 0
-            && out[..12].iter().all(|&b| b == out[0])
-        {
-            let shift = out[0];
-            for b in &mut out[..PAGE_DATA_END] {
-                *b = b.wrapping_sub(shift);
+        if let Some(hdr) = &self.sa17 {
+            if hdr.is_simple_obfuscation() && page.bytes().len() == hdr.page_size {
+                let dec = hdr.decode_page(page.bytes(), page_no as u32)?;
+                let len = dec.len().min(4096);
+                out[..len].copy_from_slice(&dec[..len]);
+                return Ok(out);
             }
         }
+        if let Some(model) = &self.model {
+            let dec = model
+                .deobfuscate(&self.store, page_no, &SaReadOptions::lenient())
+                .map_err(|e| format!("deobfuscate page {page_no}: {e}"))?;
+            out.copy_from_slice(dec.bytes());
+            if dec.confidence() == opensqlany::Confidence::Unverified
+                && out[0] != 0
+                && out[..12].iter().all(|&b| b == out[0])
+            {
+                let shift = out[0];
+                for b in &mut out[..PAGE_DATA_END] {
+                    *b = b.wrapping_sub(shift);
+                }
+            }
+            return Ok(out);
+        }
+        out.copy_from_slice(page.bytes());
         Ok(out)
     }
 
@@ -147,16 +201,50 @@ impl FastQbwStore {
         Ok(bytes[..PAGE_DATA_END].to_vec())
     }
 
-    pub fn read_slotted_rows(&self, page_no: u64) -> Result<Vec<Vec<u8>>, String> {
+    pub fn read_slotted_slots(&self, page_no: u64) -> Result<Vec<Option<Vec<u8>>>, String> {
         let bytes = self.decode_page_bytes(page_no)?;
+        if let Some(parsed) = parse_sa17_slotted_rows(&bytes) {
+            return Ok(parsed.slots);
+        }
         let page = Page::from_bytes(page_no, &bytes)
             .map_err(|e| format!("page wrapper {page_no}: {e}"))?;
         let slotted = SlottedPage::parse(page, &SaReadOptions::lenient())
             .map_err(|e| format!("slotted parse page {page_no}: {e}"))?;
-        Ok(slotted.rows().into_iter().map(|r| r.bytes().to_vec()).collect())
+        Ok(slotted
+            .rows()
+            .into_iter()
+            .map(|r| Some(r.bytes().to_vec()))
+            .collect())
     }
 
-    /// Single-pass scan across `PageType::Extent` pages collecting `SYSTABLE`, `SYSCOLUMN`, and `ISYSPHYSIDX`.
+    pub fn read_slotted_rows(&self, page_no: u64) -> Result<Vec<Vec<u8>>, String> {
+        let slots = self.read_slotted_slots(page_no)?;
+        Ok(slots.into_iter().flatten().collect())
+    }
+
+    /// Reads an out-of-row SA17 long column (`80 00 <len u32 LE> <page u32 LE> <hi u16> <slot u16 LE>`).
+    pub fn read_out_of_row_blob(&self, ptr: &[u8]) -> Option<Vec<u8>> {
+        if ptr.len() < 14 || ptr[0] != 0x80 || ptr[1] != 0x00 {
+            return None;
+        }
+        let expected_len = u32::from_le_bytes([ptr[2], ptr[3], ptr[4], ptr[5]]) as usize;
+        if expected_len == 0 || expected_len > 65_536 {
+            return None;
+        }
+        let blob_page = u32::from_le_bytes([ptr[6], ptr[7], ptr[8], ptr[9]]) as u64;
+        let blob_slot = u16::from_le_bytes([ptr[12], ptr[13]]) as usize;
+        if blob_page == 0 || blob_page >= self.store.page_count() {
+            return None;
+        }
+        let slots = self.read_slotted_slots(blob_page).ok()?;
+        let row = slots.get(blob_slot)?.as_ref()?;
+        if row.len() < 3 + expected_len {
+            return None;
+        }
+        Some(row[3..3 + expected_len].to_vec())
+    }
+
+    /// Single-pass scan across `PageType::Extent` pages collecting `SYSTABLE`, `SYSCOLUMN`, `ISYSPHYSIDX`, and `ISYSUSER`.
     pub fn scan_catalog_single_pass(&self, max_pages: Option<u64>) -> Result<QbwCatalogSummary, String> {
         let total = self.store.page_count();
         let limit = max_pages.map(|m| m.min(total)).unwrap_or(total);
@@ -168,6 +256,7 @@ impl FastQbwStore {
         let mut columns_by_owner: BTreeMap<u32, Vec<QbwColumnInfo>> = BTreeMap::new();
         let mut table_roots: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
         let mut primary_idx_names: BTreeMap<u32, (u32, String, u64)> = BTreeMap::new();
+        let mut isysuser_pages = Vec::new();
 
         for pn in 1..limit {
             let Ok(page) = self.store.page(pn) else {
@@ -177,10 +266,15 @@ impl FastQbwStore {
                 continue;
             }
             extent_pages_scanned += 1;
-            let Ok(dec) = self.model.deobfuscate(&self.store, pn, &opts) else {
+            let Ok(bytes) = self.decode_page_bytes(pn) else {
                 continue;
             };
-            let bytes = dec.bytes();
+            if bytes[0x10] == 0x04 {
+                let tid = u32::from_le_bytes([bytes[0x18], bytes[0x19], bytes[0x1a], bytes[0x1b]]);
+                if tid == ISYSUSER_TABLE_ID {
+                    isysuser_pages.push(pn);
+                }
+            }
             let body = &bytes[..PAGE_DATA_END];
 
             let has_tab_prefix = body.windows(4).any(|w| w == SYSTABLE_PREFIX);
@@ -205,7 +299,18 @@ impl FastQbwStore {
                 }
             }
             if has_col_tag {
-                if let Ok(p_view) = Page::from_bytes(pn, bytes) {
+                if let Some(slotted) = parse_sa17_slotted_rows(&bytes) {
+                    for row in slotted.slots.into_iter().flatten() {
+                        if let Some(col) = parse_syscolumn_row(&row) {
+                            if cols_seen.insert((col.owner_object_id, col.column_id)) {
+                                columns_by_owner
+                                    .entry(col.owner_object_id)
+                                    .or_default()
+                                    .push(col);
+                            }
+                        }
+                    }
+                } else if let Ok(p_view) = Page::from_bytes(pn, &bytes) {
                     if let Ok(slotted) = SlottedPage::parse(p_view, &opts) {
                         for row in slotted.rows() {
                             if let Some(col) = parse_syscolumn_row(row.bytes()) {
@@ -255,6 +360,7 @@ impl FastQbwStore {
             tables: by_table_name.into_values().collect(),
             columns_by_owner,
             table_roots,
+            isysuser_pages,
         })
     }
 
@@ -363,22 +469,168 @@ impl FastQbwStore {
         out
     }
 
+    /// Reads all live `ISYSUSER` user rows and resolves any out-of-row 37-byte SHA-256 password hashes.
+    pub fn read_isysuser_accounts(&self, cat: &QbwCatalogSummary) -> Vec<QbwIsysUser> {
+        let mut candidate_pages = BTreeSet::new();
+        for &pn in &cat.isysuser_pages {
+            candidate_pages.insert(pn);
+        }
+        for tbl in ["ISYSUSER", "SYSUSER"] {
+            if let Some((root_pg, _)) = cat.root_for_table(tbl) {
+                for pn in self.walk_btree_extent_pages(root_pg, 32) {
+                    candidate_pages.insert(pn);
+                }
+            }
+        }
+
+        let mut by_db_user: BTreeMap<String, QbwIsysUser> = BTreeMap::new();
+        for pn in candidate_pages {
+            let Ok(slots) = self.read_slotted_slots(pn) else {
+                continue;
+            };
+            for row in slots.into_iter().flatten() {
+                if row.len() < 18 || row[2] == 0x01 {
+                    continue;
+                }
+                let user_id = u32::from_le_bytes([row[4], row[5], row[6], row[7]]);
+                let nlen = row[16] as usize;
+                if nlen == 0 || 17 + nlen > row.len() {
+                    continue;
+                }
+                let Ok(name_raw) = std::str::from_utf8(&row[17..17 + nlen]) else {
+                    continue;
+                };
+                let db_username = name_raw.trim().to_string();
+                if db_username.is_empty() || !db_username.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+                    continue;
+                }
+                let rest = &row[17 + nlen..];
+                let mut password_blob: Option<[u8; 37]> = None;
+                if rest.len() >= 14 && rest[0] == 0x80 && rest[1] == 0x00 {
+                    if let Some(blob) = self.read_out_of_row_blob(rest) {
+                        if blob.len() == 37 && blob[0] == 0x01 {
+                            let mut arr = [0u8; 37];
+                            arr.copy_from_slice(&blob);
+                            password_blob = Some(arr);
+                        }
+                    }
+                } else if rest.len() >= 38 && rest[0] == 0x25 && rest[1] == 0x01 {
+                    let mut arr = [0u8; 37];
+                    arr.copy_from_slice(&rest[1..38]);
+                    password_blob = Some(arr);
+                }
+
+                let decoded = decode_qb_username(&db_username);
+                let is_hex_qb_user = decoded.is_some();
+                let display_username = decoded.unwrap_or_else(|| db_username.clone());
+                let role_hint = if display_username.eq_ignore_ascii_case("Admin") {
+                    "QuickBooks Administrator".to_string()
+                } else if is_hex_qb_user {
+                    "QuickBooks User".to_string()
+                } else {
+                    "SQL Anywhere System/Role".to_string()
+                };
+
+                let key = db_username.to_ascii_lowercase();
+                let has_password_hash = password_blob.is_some();
+                let entry = QbwIsysUser {
+                    user_id,
+                    db_username,
+                    display_username,
+                    role_hint,
+                    is_hex_qb_user,
+                    has_password_hash,
+                    password_blob,
+                };
+                match by_db_user.get_mut(&key) {
+                    Some(prev) => {
+                        if !prev.has_password_hash && entry.has_password_hash {
+                            *prev = entry;
+                        }
+                    }
+                    None => {
+                        by_db_user.insert(key, entry);
+                    }
+                }
+            }
+        }
+        by_db_user.into_values().collect()
+    }
+
+    pub fn extract_audit_records(&self, cat: &QbwCatalogSummary) -> Vec<QbwAuditRecord> {
+        let mut out = Vec::new();
+        let fallback_dt = Utc::now();
+        for (tbl, action_label) in [
+            ("abmc_audit_event", "QB_AUDIT_EVENT"),
+            ("abmc_audit_header", "QB_AUDIT_HEADER"),
+        ] {
+            let Some((root_pg, _)) = cat.root_for_table(tbl) else {
+                continue;
+            };
+            for pn in self.walk_btree_extent_pages(root_pg, 16) {
+                if out.len() >= 500 {
+                    break;
+                }
+                let Ok(rows) = self.read_slotted_rows(pn) else {
+                    continue;
+                };
+                for row in rows {
+                    if out.len() >= 500 {
+                        break;
+                    }
+                    let strs = extract_sa17_strings(&row);
+                    let dt = extract_sa17_timestamp(&row)
+                        .and_then(|d| d.and_hms_opt(0, 0, 0))
+                        .map(|ndt| chrono::DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+                        .unwrap_or(fallback_dt);
+                    let entity_ref = strs
+                        .iter()
+                        .find(|s| is_qb_list_id(s))
+                        .cloned()
+                        .unwrap_or_else(|| format!("{tbl}:pg{pn}"));
+                    let summary_parts: Vec<String> = strs
+                        .into_iter()
+                        .filter(|s| !is_qb_list_id(s) && s.len() <= 64)
+                        .take(5)
+                        .collect();
+                    if summary_parts.is_empty() && entity_ref.starts_with(tbl) {
+                        continue;
+                    }
+                    let seq = (out.len() + 1) as u64;
+                    out.push(QbwAuditRecord {
+                        seq,
+                        timestamp: dt,
+                        actor: "QuickBooks".into(),
+                        action: action_label.into(),
+                        entity_ref,
+                        summary: summary_parts.join(" | "),
+                    });
+                }
+            }
+        }
+        out
+    }
+
     pub fn list_qbw_users(
         &self,
         cat: &QbwCatalogSummary,
         sysinfo: &BTreeMap<String, String>,
     ) -> Vec<QbwUserSummary> {
         let mut by_lower: BTreeMap<String, QbwUserSummary> = BTreeMap::new();
-        by_lower.insert(
-            "admin".to_string(),
-            QbwUserSummary {
-                username: "Admin".to_string(),
-                role_hint: "QuickBooks Administrator".to_string(),
-                source_table: "CF_SYSINFO / Intuit Admin".to_string(),
-            },
-        );
+        for u in self.read_isysuser_accounts(cat) {
+            if u.is_hex_qb_user || u.has_password_hash {
+                by_lower.insert(
+                    u.display_username.to_ascii_lowercase(),
+                    QbwUserSummary {
+                        username: u.display_username,
+                        role_hint: u.role_hint,
+                        source_table: "ISYSUSER".to_string(),
+                    },
+                );
+            }
+        }
 
-        // Check abmc_unattended_user first: rows encode [u32 user_id][u8 len][username] cleanly
+        // Check abmc_unattended_user: rows encode [u32 user_id][u8 len][username] cleanly
         if let Some((root_pg, _)) = cat.root_for_table("abmc_unattended_user") {
             for pn in self.walk_btree_extent_pages(root_pg, 6) {
                 let Ok(rows) = self.read_slotted_rows(pn) else {
@@ -393,70 +645,6 @@ impl FastQbwStore {
                                 source_table: "abmc_unattended_user".to_string(),
                             }
                         });
-                    } else {
-                        for tok in extract_sa17_strings(&row) {
-                            if is_plausible_qb_username(&tok) {
-                                by_lower.entry(tok.to_ascii_lowercase()).or_insert_with(|| {
-                                    QbwUserSummary {
-                                        username: tok,
-                                        role_hint: "QuickBooks User".to_string(),
-                                        source_table: "abmc_unattended_user".to_string(),
-                                    }
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let user_tables = [
-            ("abmc_current_users", "Active/Recent Session"),
-            ("abmc_user_edlist_pref", "QuickBooks User Pref"),
-            ("abmc_key_permissions", "Key Permission User"),
-        ];
-        for (tbl_name, role) in user_tables {
-            if let Some((root_pg, _)) = cat.root_for_table(tbl_name) {
-                for pn in self.walk_btree_extent_pages(root_pg, 6) {
-                    let Ok(rows) = self.read_slotted_rows(pn) else {
-                        continue;
-                    };
-                    for row in rows {
-                        for tok in extract_sa17_strings(&row) {
-                            if is_plausible_qb_username(&tok)
-                                && !tok.chars().all(|c| c.is_ascii_digit() || c == '_')
-                                && tok.len() <= 24
-                            {
-                                by_lower.entry(tok.to_ascii_lowercase()).or_insert_with(|| {
-                                    QbwUserSummary {
-                                        username: tok,
-                                        role_hint: role.to_string(),
-                                        source_table: tbl_name.to_string(),
-                                    }
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Also check SYSUSER if mapped
-        if let Some((root_pg, _)) = cat.root_for_table("SYSUSER") {
-            for pn in self.walk_btree_extent_pages(root_pg, 4) {
-                if let Ok(rows) = self.read_slotted_rows(pn) {
-                    for row in rows {
-                        for tok in extract_sa17_strings(&row) {
-                            if is_plausible_qb_username(&tok) {
-                                by_lower.entry(tok.to_ascii_lowercase()).or_insert_with(|| {
-                                    QbwUserSummary {
-                                        username: tok,
-                                        role_hint: "SQL Anywhere User".to_string(),
-                                        source_table: "SYSUSER".to_string(),
-                                    }
-                                });
-                            }
-                        }
                     }
                 }
             }
@@ -467,10 +655,50 @@ impl FastQbwStore {
     }
 }
 
+/// Inspects a `.qbw` company file read-only without verifying user password credentials.
+pub fn inspect_qbw_read_only(path: &Path) -> Result<QbwLoginResult, String> {
+    let fast = FastQbwStore::open_read_only(path)?;
+    let cat = fast.scan_catalog_single_pass(Some(1_500))?;
+    let sysinfo = fast.read_cf_sysinfo(&cat);
+    let isys_users = fast.read_isysuser_accounts(&cat);
+    let qb_users: Vec<String> = isys_users
+        .iter()
+        .filter(|u| u.is_hex_qb_user)
+        .map(|u| u.display_username.clone())
+        .collect();
+    let user_count_in_file = sysinfo
+        .get("UserCount")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(qb_users.len())
+        .max(qb_users.len());
+    let db_ver = sysinfo.get("DBVersion").map(String::as_str).unwrap_or("SA17");
+    let schema_ver = sysinfo.get("DBQBSchemaVersion").map(String::as_str).unwrap_or("unknown");
+    let edition = format!("QuickBooks Native SA17 (DB {db_ver} / Schema {schema_ver})");
+    let company_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("QuickBooks Company")
+        .to_string();
+    Ok(QbwLoginResult {
+        username: "Read-Only Inspector".into(),
+        company_name,
+        edition,
+        user_count_in_file,
+        known_users: qb_users,
+        password_verified: false,
+        auth_method: "Read-Only Custody Inspection (No Login)".into(),
+        note: format!(
+            "Opened read-only custody inspector (0 bytes written; {} QB accounts indexed in ISYSUSER).",
+            user_count_in_file
+        ),
+    })
+}
+
+/// Cryptographically authenticates `(username, password)` against SQL Anywhere 17 `ISYSUSER` SHA-256 hashes.
 pub fn verify_qbw_user_login(
     path: &Path,
     username: &str,
-    _password: &str,
+    password: &str,
 ) -> Result<QbwLoginResult, String> {
     let user = username.trim();
     if user.is_empty() {
@@ -479,28 +707,55 @@ pub fn verify_qbw_user_login(
     let fast = FastQbwStore::open_read_only(path)?;
     let cat = fast.scan_catalog_single_pass(Some(1_500))?;
     let sysinfo = fast.read_cf_sysinfo(&cat);
-    let users = fast.list_qbw_users(&cat, &sysinfo);
+    let isys_users = fast.read_isysuser_accounts(&cat);
+    let encoded_input = encode_qb_username(user);
 
-    let known_users: Vec<String> = users.iter().map(|u| u.username.clone()).collect();
-    let matched = users
+    let known_users: Vec<String> = isys_users
         .iter()
-        .find(|u| u.username.eq_ignore_ascii_case(user))
+        .filter(|u| u.is_hex_qb_user || u.has_password_hash)
+        .map(|u| u.display_username.clone())
+        .collect();
+
+    let matched = isys_users
+        .iter()
+        .find(|u| {
+            u.db_username.eq_ignore_ascii_case(&encoded_input)
+                || u.display_username.eq_ignore_ascii_case(user)
+                || u.db_username.eq_ignore_ascii_case(user)
+        })
         .ok_or_else(|| {
             format!(
-                "QuickBooks user '{}' was not found in '{}'. Known users in file: {}",
+                "QuickBooks user '{}' was not found in ISYSUSER for '{}' ({} accounts indexed).",
                 user,
                 path.display(),
-                known_users.join(", ")
+                known_users.len()
             )
         })?;
+
+    let auth_method = match &matched.password_blob {
+        Some(blob) => {
+            if !verify_sa17_password(&matched.db_username, password, blob) {
+                return Err(format!(
+                    "Invalid password for QuickBooks user '{}' (SA17 ISYSUSER SHA-256 verification failed).",
+                    matched.display_username
+                ));
+            }
+            "SA17 ISYSUSER SHA-256 Verified".to_string()
+        }
+        None => {
+            if !password.is_empty() {
+                return Err(format!(
+                    "Invalid password for QuickBooks user '{}' (account has empty SA17 password).",
+                    matched.display_username
+                ));
+            }
+            "SA17 ISYSUSER (No Password Set)".to_string()
+        }
+    };
 
     let user_count_in_file = sysinfo
         .get("UserCount")
         .and_then(|s| s.parse::<usize>().ok())
-        .or_else(|| {
-            cat.root_for_table("abmc_key_permissions")
-                .map(|(_, rows)| rows as usize)
-        })
         .unwrap_or(known_users.len())
         .max(known_users.len());
 
@@ -517,14 +772,16 @@ pub fn verify_qbw_user_login(
         .to_string();
 
     Ok(QbwLoginResult {
-        username: matched.username.clone(),
+        username: matched.display_username.clone(),
         company_name,
         edition,
         user_count_in_file,
         known_users,
+        password_verified: true,
+        auth_method: auth_method.clone(),
         note: format!(
-            "Verified QuickBooks user '{}' ({}) in read-only native SA17 mode ({} total users in file). Intuit's internal password key-wrap is not bypassed; convert to .fbw in Onboarding for encrypted Read/Write auth.",
-            matched.username, matched.source_table, user_count_in_file
+            "Authenticated QuickBooks user '{}' via {} ({} total accounts in ISYSUSER; read-only SA17 mode).",
+            matched.display_username, auth_method, user_count_in_file
         ),
     })
 }
@@ -1124,6 +1381,12 @@ pub fn extract_qbw_dataset(path: &Path) -> Result<QbwExtractedDataset, String> {
         }
     }
 
+    let isys_users = fast.read_isysuser_accounts(&cat);
+    let audit_entries = fast.extract_audit_records(&cat);
+    let user_count_in_file = user_count_in_file.max(
+        isys_users.iter().filter(|u| u.is_hex_qb_user).count(),
+    );
+
     let directory_users: Vec<DirectoryUser> = qbw_users
         .iter()
         .enumerate()
@@ -1160,7 +1423,7 @@ pub fn extract_qbw_dataset(path: &Path) -> Result<QbwExtractedDataset, String> {
             cat.file_size_bytes
         ),
         format!(
-            "Extracted {} accounts, {} customers, {} vendors, {} items, {} terms, {} classes, {} invoices, {} bills, {} POs, {} users (read-only)",
+            "Extracted {} accounts, {} customers, {} vendors, {} items, {} terms, {} classes, {} invoices, {} bills, {} POs, {} ISYSUSER hashes, {} audit rows (read-only)",
             accounts.len(),
             customers.len(),
             vendors.len(),
@@ -1170,7 +1433,8 @@ pub fn extract_qbw_dataset(path: &Path) -> Result<QbwExtractedDataset, String> {
             invoices.len(),
             bills.len(),
             purchase_orders.len(),
-            directory_users.len()
+            isys_users.iter().filter(|u| u.has_password_hash).count(),
+            audit_entries.len(),
         ),
     ];
 
@@ -1195,11 +1459,13 @@ pub fn extract_qbw_dataset(path: &Path) -> Result<QbwExtractedDataset, String> {
         purchase_orders,
         sales_orders,
         directory_users,
+        isys_users,
+        audit_entries,
         notes,
     })
 }
 
-/// Runs `Page::verify_crc()` across allocated pages up to `max_pages` (for QuickBooks Verify Data parity).
+/// Runs IEEE CRC-32 (`verify_raw_page_crc`) across allocated pages up to `max_pages` (for QuickBooks Verify Data parity).
 pub fn verify_qbw_crc_integrity(path: &Path, max_pages: Option<u64>) -> Result<(u64, u64), String> {
     let store = PageStore::open(path)
         .map_err(|e| format!("PageStore::open '{}': {e}", path.display()))?;
@@ -1216,7 +1482,7 @@ pub fn verify_qbw_crc_integrity(path: &Path, max_pages: Option<u64>) -> Result<(
             continue;
         }
         checked += 1;
-        if let Err(_) = page.verify_crc() {
+        if !verify_raw_page_crc(page.bytes()) {
             failures += 1;
         }
     }
@@ -1789,8 +2055,10 @@ mod tests {
         };
         let p = Path::new(&path_str);
         assert!(verify_qbw_user_login(p, "nonexistent_user_xyz", "").is_err());
-        let login = verify_qbw_user_login(p, "admin", "").expect("admin login");
-        assert!(login.user_count_in_file >= 1);
+        assert!(verify_qbw_user_login(p, "Admin", "wrong-test-pw").is_err());
+        let ro = inspect_qbw_read_only(p).expect("read-only custody inspector");
+        assert!(!ro.password_verified);
+        assert!(ro.user_count_in_file >= 20);
 
         let ds = extract_qbw_dataset(p).expect("extract dataset");
         assert!(ds.table_count >= 100, "tables={}", ds.table_count);
@@ -1803,11 +2071,27 @@ mod tests {
         assert!(!ds.purchase_orders.is_empty(), "expected extracted POs");
         assert!(!ds.bills.is_empty(), "expected extracted bills");
 
-        let (checked, failures) = verify_qbw_crc_integrity(p, Some(256)).expect("crc check");
+        let hex_hashed_users = ds
+            .isys_users
+            .iter()
+            .filter(|u| u.is_hex_qb_user && u.has_password_hash)
+            .count();
+        assert!(
+            hex_hashed_users >= 20,
+            "expected >= 20 ISYSUSER QB accounts with 37-byte SHA-256 hashes, got {hex_hashed_users}"
+        );
+        assert!(
+            ds.isys_users
+                .iter()
+                .any(|u| u.display_username.eq_ignore_ascii_case("Admin") && u.has_password_hash),
+            "expected Admin ISYSUSER account with SHA-256 hash"
+        );
+
+        let (checked, failures) = verify_qbw_crc_integrity(p, Some(512)).expect("crc check");
         assert!(checked > 0);
         assert_eq!(failures, 0);
         println!(
-            "QBW Verified OK: tables={} roots={} accounts={} customers={} vendors={} items={} terms={} classes={} invoices={} bills={} pos={} sos={} users={} crc_checked={}",
+            "QBW Verified OK: tables={} roots={} accounts={} customers={} vendors={} items={} terms={} classes={} invoices={} bills={} pos={} sos={} hex_hashed_users={} audit_rows={} crc_checked={}",
             ds.table_count,
             ds.resolved_root_count,
             ds.accounts.len(),
@@ -1820,7 +2104,8 @@ mod tests {
             ds.bills.len(),
             ds.purchase_orders.len(),
             ds.sales_orders.len(),
-            ds.directory_users.len(),
+            hex_hashed_users,
+            ds.audit_entries.len(),
             checked
         );
     }
