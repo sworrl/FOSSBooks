@@ -176,12 +176,6 @@ Write-Host "FOSSBooks removed. Data preserved at: {}"
     }
 
     if opts.launch_after && app_exe.exists() {
-        if db_exe.exists() {
-            let _ = Command::new(&db_exe)
-                .args(["--data-dir", &data_root.to_string_lossy()])
-                .spawn();
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
         if launcher_exe.exists() {
             let _ = Command::new(&launcher_exe).arg("--tray").spawn();
         }

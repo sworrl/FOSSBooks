@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "27.001.006",
+    [string]$Version = "27.001.007",
     [string]$Channel = "stable",
     [string]$FeedDir = "",
     [string]$Thumbprint = "1DD591FE302792619448B852E6D30BB4CAB30833",

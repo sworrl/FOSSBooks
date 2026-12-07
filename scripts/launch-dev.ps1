@@ -1,5 +1,6 @@
 param(
-    [switch]$WithServer
+    [switch]$WithServer,
+    [switch]$DebugBuild
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,11 +11,25 @@ $dataDir = Join-Path $env:LOCALAPPDATA 'FOSSBooks\data'
 function Resolve-LatestBinary {
     param([Parameter(Mandatory = $true)][string]$Name)
 
-    $candidates = @(
-        (Join-Path $repoRoot "target\debug\$Name"),
-        (Join-Path $repoRoot "target\release\$Name"),
-        (Join-Path $repoRoot "dist\$Name")
-    ) | Where-Object { Test-Path $_ }
+    $candidates = if ($DebugBuild) {
+        @(
+            (Join-Path $repoRoot "target\debug\$Name"),
+            (Join-Path $repoRoot "target\release\$Name"),
+            (Join-Path $repoRoot "dist\$Name")
+        ) | Where-Object { Test-Path $_ }
+    } else {
+        $rel = @(
+            (Join-Path $repoRoot "target\release\$Name"),
+            (Join-Path $repoRoot "dist\$Name")
+        ) | Where-Object { Test-Path $_ }
+        if ($rel) {
+            $rel
+        } else {
+            @(
+                (Join-Path $repoRoot "target\debug\$Name")
+            ) | Where-Object { Test-Path $_ }
+        }
+    }
 
     if (-not $candidates) {
         throw "No built binary found for $Name under target\debug, target\release, or dist."
