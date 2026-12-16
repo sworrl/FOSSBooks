@@ -2246,6 +2246,7 @@ impl eframe::App for FossBooksApp {
                             ui.heading(format!("{app_label} ({FOSSBOOKS_VERSION})"));
                             ui.label("64-bit Rust Accounting & Wholesale Suite");
                             ui.label("Publisher: Falcon Technix");
+                            ui.label("License: AGPL-3.0-or-later");
                             ui.label("Storage: Urðarbrunnr v2 (redb + XChaCha20 + SHA-512)");
                             ui.label(format!("Active Source: {}", self.snap.transport.label()));
                             ui.label(format!("Theme Mode: {}", self.theme_mode.label()));

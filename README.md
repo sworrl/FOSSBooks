@@ -136,4 +136,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\publish-release.ps1
 
 ## License
 
-Licensed under `GPL-3.0-or-later` (see `Cargo.toml`).
+Licensed under `AGPL-3.0-or-later` (see [LICENSE](LICENSE) and `Cargo.toml`).

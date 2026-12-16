@@ -100,7 +100,7 @@ def build_hero_banner() -> str:
     draw.text((badge_x + 14, 92), "v27.001.004  |  x64", font=F_MONO, fill=(110, 231, 183))
 
     draw.rounded_rectangle([badge_x + 210, 86, badge_x + 410, 118], radius=6, fill=(24, 36, 58), outline=ACCENT_BLUE, width=1)
-    draw.text((badge_x + 224, 92), "GPL-3.0-or-later", font=F_MONO, fill=(147, 197, 253))
+    draw.text((badge_x + 224, 92), "AGPL-3.0-or-later", font=F_MONO, fill=(147, 197, 253))
 
     draw.text(
         (rx, 140),
