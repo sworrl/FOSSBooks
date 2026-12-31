@@ -853,16 +853,28 @@ pub fn build_http_router(state: Arc<ServerState>) -> Router {
 
 async fn http_health(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
     match state.store.metrics() {
-        Ok(m) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "status": "ok",
-                "company": m.company_name,
-                "audit_seq": m.audit_seq,
-                "invoices": m.invoice_count,
-            })),
-        )
-            .into_response(),
+        Ok(m) => {
+            let users = state
+                .store
+                .list_company_users()
+                .map(|u| u.len())
+                .unwrap_or(0);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": "ok",
+                    "company": m.company_name,
+                    "audit_seq": m.audit_seq,
+                    "accounts": m.account_count,
+                    "customers": m.customer_count,
+                    "vendors": m.vendor_count,
+                    "items": m.item_count,
+                    "invoices": m.invoice_count,
+                    "users": users,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

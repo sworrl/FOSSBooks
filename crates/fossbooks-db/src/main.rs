@@ -6,7 +6,7 @@ use chrono::{NaiveDate, Utc};
 use fossbooks_core::starter::demo_dataset;
 use fossbooks_core::{
     Account, AccountType, Address, Customer, Invoice, Item, ItemKind, Money, TxnHeader, TxnKind,
-    Vendor, WriteMode,
+    Vendor, WriteMode, FOSSBOOKS_VERSION,
 };
 use fossbooks_db::{
     build_http_router, spawn_tcp_listener, ServerState, DEFAULT_HTTP_ADDR, DEFAULT_PIPE_NAME,
@@ -361,20 +361,39 @@ async fn run_headless(
         let piparr_url = bg_piparr_sync_url.clone();
         let qbw_path = bg_qbw_sync_path.clone();
         let cname = company_name.clone();
+        let status_file = data_dir.join("mirror_sync_status.json");
         tokio::spawn(async move {
             let mut tick_count: u64 = 0;
             loop {
                 let run_qbw_users = tick_count == 0 || tick_count.is_multiple_of(24);
-                if let Err(e) = sync_live_mirror_once(
+                let res = sync_live_mirror_once(
                     &sync_store,
                     piparr_url.as_deref(),
                     qbw_path.as_deref(),
                     cname.as_deref(),
                     run_qbw_users,
                 )
-                .await
-                {
-                    warn!("mirror sync pass failed: {e}");
+                .await;
+                let status_json = match &res {
+                    Ok(summary) => {
+                        info!("mirror sync pass complete: {summary}");
+                        serde_json::json!({
+                            "timestamp": Utc::now().to_rfc3339(),
+                            "ok": true,
+                            "summary": summary,
+                        })
+                    }
+                    Err(e) => {
+                        warn!("mirror sync pass failed: {e}");
+                        serde_json::json!({
+                            "timestamp": Utc::now().to_rfc3339(),
+                            "ok": false,
+                            "error": e,
+                        })
+                    }
+                };
+                if let Ok(bytes) = serde_json::to_vec_pretty(&status_json) {
+                    let _ = std::fs::write(&status_file, bytes);
                 }
                 tick_count = tick_count.wrapping_add(1);
                 tokio::time::sleep(Duration::from_secs(600)).await;
@@ -437,128 +456,202 @@ async fn sync_live_mirror_once(
     qbw_path: Option<&Path>,
     company_name: Option<&str>,
     sync_qbw_users: bool,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let mut accounts: Vec<Account> = Vec::new();
     let mut customers: Vec<Customer> = Vec::new();
     let mut vendors: Vec<Vendor> = Vec::new();
     let mut items: Vec<Item> = Vec::new();
     let mut invoices: Vec<Invoice> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
 
     if let Some(url) = piparr_url.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(hp) = parse_host_port(url) {
-            if let Ok(v) = local_http_get_json(&hp, "/api/directory", Duration::from_secs(45)).await {
-                if let Some(arr) = v.get("contacts").and_then(|x| x.as_array()) {
-                    for (idx, c) in arr.iter().enumerate() {
-                        let ty = val_str(c, "type");
-                        if ty.eq_ignore_ascii_case("customer") {
-                            customers.push(customer_from_dir(c));
-                        } else if ty.eq_ignore_ascii_case("vendor") {
-                            vendors.push(vendor_from_dir(idx, c));
+            let mut client = PiparrSyncClient::new(hp);
+            match client
+                .get_json("/api/directory", Duration::from_secs(45))
+                .await
+            {
+                Ok(v) => {
+                    if let Some(arr) = v.get("contacts").and_then(|x| x.as_array()) {
+                        for (idx, c) in arr.iter().enumerate() {
+                            let ty = val_str(c, "type");
+                            if ty.eq_ignore_ascii_case("customer") {
+                                customers.push(customer_from_dir(c));
+                            } else if ty.eq_ignore_ascii_case("vendor") {
+                                vendors.push(vendor_from_dir(idx, c));
+                            }
                         }
                     }
                 }
-            }
-            if let Ok(v) = local_http_get_json(
-                &hp,
-                "/api/inventory?limit=5000&offset=0",
-                Duration::from_secs(30),
-            )
-            .await
-            {
-                if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
-                    for (idx, it) in arr.iter().enumerate() {
-                        items.push(item_from_inv_json(idx, it));
-                    }
+                Err(e) => {
+                    warn!("piparr /api/directory failed: {e}");
+                    notes.push(format!("dir_err={e}"));
                 }
             }
-            if let Ok(v) =
-                local_http_get_json(&hp, "/api/owner/metrics", Duration::from_secs(15)).await
+            match client
+                .get_json("/api/inventory?limit=5000&offset=0", Duration::from_secs(30))
+                .await
             {
-                if let Some(arr) = v
-                    .get("metrics")
-                    .and_then(|m| m.get("accounts"))
-                    .and_then(|a| a.as_array())
-                {
-                    for (idx, a) in arr.iter().enumerate() {
-                        let name = val_str(a, "name");
-                        if name.is_empty() {
-                            continue;
+                Ok(v) => {
+                    if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
+                        for (idx, it) in arr.iter().enumerate() {
+                            items.push(item_from_inv_json(idx, it));
                         }
-                        let ty_s = a.get("type").and_then(|x| x.as_str()).unwrap_or("OtherAsset");
-                        let bal = a.get("balance").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                        accounts.push(Account {
-                            list_id: format!("acct-live-{idx}"),
-                            edit_sequence: 1,
-                            account_number: String::new(),
-                            name: name.clone(),
-                            full_name: name,
-                            account_type: map_acct_type(ty_s),
-                            description: ty_s.to_string(),
-                            balance: Money((bal * 100.0).round() as i64),
-                            is_active: true,
-                        });
                     }
                 }
+                Err(e) => {
+                    warn!("piparr /api/inventory failed: {e}");
+                    notes.push(format!("inv_err={e}"));
+                }
             }
-            if let Ok(v) =
-                local_http_get_json(&hp, "/api/orders?limit=250", Duration::from_secs(20)).await
+            match client
+                .get_json("/api/owner/metrics", Duration::from_secs(15))
+                .await
             {
-                if let Some(arr) = v.get("orders").and_then(|x| x.as_array()) {
-                    for o in arr {
-                        invoices.push(invoice_from_order(o));
+                Ok(v) => {
+                    if let Some(arr) = v
+                        .get("metrics")
+                        .and_then(|m| m.get("accounts"))
+                        .and_then(|a| a.as_array())
+                    {
+                        for (idx, a) in arr.iter().enumerate() {
+                            let name = val_str(a, "name");
+                            if name.is_empty() {
+                                continue;
+                            }
+                            let ty_s = a
+                                .get("type")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("OtherAsset");
+                            let bal = a.get("balance").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            accounts.push(Account {
+                                list_id: format!("acct-live-{idx}"),
+                                edit_sequence: 1,
+                                account_number: String::new(),
+                                name: name.clone(),
+                                full_name: name,
+                                account_type: map_acct_type(ty_s),
+                                description: ty_s.to_string(),
+                                balance: Money((bal * 100.0).round() as i64),
+                                is_active: true,
+                            });
+                        }
                     }
+                }
+                Err(e) => {
+                    warn!("piparr /api/owner/metrics failed: {e}");
+                    notes.push(format!("metrics_err={e}"));
+                }
+            }
+            match client
+                .get_json("/api/orders?limit=250", Duration::from_secs(20))
+                .await
+            {
+                Ok(v) => {
+                    if let Some(arr) = v.get("orders").and_then(|x| x.as_array()) {
+                        for o in arr {
+                            invoices.push(invoice_from_order(o));
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("piparr /api/orders failed: {e}");
+                    notes.push(format!("orders_err={e}"));
                 }
             }
         }
     }
 
-    let need_qbw_entities =
-        accounts.is_empty() || customers.is_empty() || vendors.is_empty() || items.is_empty() || invoices.is_empty();
+    let need_qbw_entities = accounts.is_empty()
+        || customers.is_empty()
+        || vendors.is_empty()
+        || items.is_empty()
+        || invoices.is_empty();
     if let Some(qp) = qbw_path {
-        if qp.exists() && (sync_qbw_users || need_qbw_entities) {
-            let qp_owned = qp.to_path_buf();
-            let store_clone = store.clone();
-            let qbw_res = tokio::task::spawn_blocking(move || -> Result<Option<fossbooks_urd::QbwExtractedDataset>, String> {
-                if need_qbw_entities {
-                    let ds = extract_qbw_dataset(&qp_owned)?;
-                    if sync_qbw_users {
-                        let _ = store_clone.sync_qbw_isys_users(&ds.isys_users, "qbw-user-sync");
-                    }
-                    Ok(Some(ds))
-                } else {
-                    let fast = fossbooks_urd::FastQbwStore::open_read_only(&qp_owned)?;
-                    let cat = fast.scan_catalog_single_pass(Some(DEFAULT_CATALOG_SCAN_PAGES))?;
-                    let users = fast.read_isysuser_accounts(&cat);
-                    let synced = store_clone
-                        .sync_qbw_isys_users(&users, "qbw-user-sync")
-                        .map_err(|e| e.to_string())?;
-                    info!("background ISYSUSER sync updated {synced} accounts");
-                    Ok(None)
-                }
-            })
-            .await
-            .map_err(|e| format!("qbw sync join: {e}"))??;
+        if sync_qbw_users || need_qbw_entities {
+            let candidates = qbw_readable_candidates(qp);
+            if !candidates.is_empty() {
+                let store_clone = store.clone();
+                let qbw_res = tokio::task::spawn_blocking(
+                    move || -> Result<(Option<fossbooks_urd::QbwExtractedDataset>, usize), String> {
+                        let mut last_err = String::from("no readable qbw/adr candidate");
+                        for cand in candidates {
+                            if need_qbw_entities {
+                                match extract_qbw_dataset(&cand) {
+                                    Ok(ds) => {
+                                        let synced = if sync_qbw_users {
+                                            store_clone
+                                                .sync_qbw_isys_users(&ds.isys_users, "qbw-user-sync")
+                                                .unwrap_or(0)
+                                        } else {
+                                            0
+                                        };
+                                        return Ok((Some(ds), synced));
+                                    }
+                                    Err(e) => last_err = format!("{}: {e}", cand.display()),
+                                }
+                            } else {
+                                match fossbooks_urd::FastQbwStore::open_read_only(&cand)
+                                    .and_then(|fast| {
+                                        let cat = fast.scan_catalog_single_pass(Some(
+                                            DEFAULT_CATALOG_SCAN_PAGES,
+                                        ))?;
+                                        Ok(fast.read_isysuser_accounts(&cat))
+                                    }) {
+                                    Ok(users) => {
+                                        let synced = store_clone
+                                            .sync_qbw_isys_users(&users, "qbw-user-sync")
+                                            .map_err(|e| e.to_string())?;
+                                        info!("background ISYSUSER sync updated {synced} accounts from {}", cand.display());
+                                        return Ok((None, synced));
+                                    }
+                                    Err(e) => last_err = format!("{}: {e}", cand.display()),
+                                }
+                            }
+                        }
+                        Err(last_err)
+                    },
+                )
+                .await;
 
-            if let Some(ds) = qbw_res {
-                if accounts.is_empty() {
-                    accounts = ds.accounts;
-                }
-                if customers.is_empty() {
-                    customers = ds.customers;
-                }
-                if vendors.is_empty() {
-                    vendors = ds.vendors;
-                }
-                if items.is_empty() {
-                    items = ds.items;
-                }
-                if invoices.is_empty() {
-                    invoices = ds.invoices;
+                match qbw_res {
+                    Ok(Ok((ds_opt, synced_u))) => {
+                        if synced_u > 0 {
+                            notes.push(format!("isys_users={synced_u}"));
+                        }
+                        if let Some(ds) = ds_opt {
+                            if accounts.is_empty() {
+                                accounts = ds.accounts;
+                            }
+                            if customers.is_empty() {
+                                customers = ds.customers;
+                            }
+                            if vendors.is_empty() {
+                                vendors = ds.vendors;
+                            }
+                            if items.is_empty() {
+                                items = ds.items;
+                            }
+                            if invoices.is_empty() {
+                                invoices = ds.invoices;
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        // Non-fatal when live .qbw is exclusively locked by QBDBMgrN; still save Piparr snapshot.
+                        warn!("qbw sync skipped (locked or unreadable): {e}");
+                        notes.push(format!("qbw_skip={e}"));
+                    }
+                    Err(e) => {
+                        warn!("qbw sync task join error: {e}");
+                        notes.push(format!("qbw_join={e}"));
+                    }
                 }
             }
         }
     }
 
+    let mut upserted = 0u64;
     if !accounts.is_empty()
         || !customers.is_empty()
         || !vendors.is_empty()
@@ -567,7 +660,12 @@ async fn sync_live_mirror_once(
     {
         let st = store.clone();
         let cn = company_name.map(String::from);
-        let n = tokio::task::spawn_blocking(move || {
+        let accts_len = accounts.len();
+        let custs_len = customers.len();
+        let vends_len = vendors.len();
+        let items_len = items.len();
+        let invs_len = invoices.len();
+        upserted = tokio::task::spawn_blocking(move || {
             st.sync_mirror_snapshot(
                 cn.as_deref(),
                 &accounts,
@@ -581,9 +679,159 @@ async fn sync_live_mirror_once(
         })
         .await
         .map_err(|e| format!("mirror upsert join: {e}"))??;
-        info!("shared URD mirror sync complete ({n} entities upserted)");
+        notes.push(format!(
+            "upserted={upserted} (accts={accts_len}, custs={custs_len}, vends={vends_len}, items={items_len}, invs={invs_len})"
+        ));
     }
-    Ok(())
+    Ok(if notes.is_empty() {
+        format!("upserted={upserted}")
+    } else {
+        notes.join("; ")
+    })
+}
+
+fn qbw_readable_candidates(primary: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if primary.exists() {
+        out.push(primary.to_path_buf());
+    }
+    // Check QuickBooks Auto Data Recovery (.qbw.adr) sibling directory when live .qbw is exclusively locked
+    if let Some(parent) = primary.parent() {
+        let adr_dir = parent.join("QuickBooksAutoDataRecovery");
+        if adr_dir.is_dir() {
+            let mut adrs: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&adr_dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_ascii_lowercase().ends_with(".qbw.adr"))
+                        .unwrap_or(false)
+                    {
+                        let mtime = ent
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        adrs.push((mtime, p));
+                    }
+                }
+            }
+            adrs.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, p) in adrs {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+struct PiparrSyncClient {
+    host_port: String,
+    session_token: Option<String>,
+    cookies: BTreeMap<String, String>,
+}
+
+impl PiparrSyncClient {
+    fn new(host_port: String) -> Self {
+        Self {
+            host_port,
+            session_token: None,
+            cookies: BTreeMap::new(),
+        }
+    }
+
+    fn ingest_cookies(&mut self, set_cookies: Vec<String>) {
+        for raw in set_cookies {
+            let pair = raw.split(';').next().unwrap_or("").trim();
+            if let Some((k, v)) = pair.split_once('=') {
+                let name = k.trim();
+                let val = v.trim();
+                if !name.is_empty() {
+                    if val.is_empty() {
+                        self.cookies.remove(name);
+                    } else {
+                        self.cookies.insert(name.to_string(), val.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fn cookie_header(&self) -> Option<String> {
+        if self.cookies.is_empty() {
+            return None;
+        }
+        Some(
+            self.cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    }
+
+    async fn ensure_token(&mut self) -> Result<String, String> {
+        if let Some(t) = &self.session_token {
+            return Ok(t.clone());
+        }
+        let ch = self.cookie_header();
+        let (code, body, sc) = local_http_get_raw(
+            &self.host_port,
+            "/api/session/token",
+            None,
+            ch.as_deref(),
+            Duration::from_secs(5),
+        )
+        .await?;
+        self.ingest_cookies(sc);
+        if code != 200 {
+            return Err(format!("HTTP {code} on /api/session/token"));
+        }
+        let v: Value = serde_json::from_slice(&body)
+            .map_err(|e| format!("json /api/session/token: {e}"))?;
+        let tok = v
+            .get("session_token")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing session_token field".to_string())?
+            .to_string();
+        self.session_token = Some(tok.clone());
+        Ok(tok)
+    }
+
+    async fn get_json(&mut self, path: &str, dur: Duration) -> Result<Value, String> {
+        let tok = self.ensure_token().await.ok();
+        let ch = self.cookie_header();
+        let (mut code, mut body, sc) = local_http_get_raw(
+            &self.host_port,
+            path,
+            tok.as_deref(),
+            ch.as_deref(),
+            dur,
+        )
+        .await?;
+        self.ingest_cookies(sc);
+        if code == 401 || code == 403 {
+            self.session_token = None;
+            let new_tok = self.ensure_token().await?;
+            let ch2 = self.cookie_header();
+            let retry = local_http_get_raw(
+                &self.host_port,
+                path,
+                Some(&new_tok),
+                ch2.as_deref(),
+                dur,
+            )
+            .await?;
+            self.ingest_cookies(retry.2);
+            code = retry.0;
+            body = retry.1;
+        }
+        if code != 200 {
+            return Err(format!("HTTP {code} on {path}"));
+        }
+        serde_json::from_slice::<Value>(&body).map_err(|e| format!("json {path}: {e}"))
+    }
 }
 
 fn parse_host_port(url: &str) -> Result<String, String> {
@@ -603,14 +851,29 @@ fn parse_host_port(url: &str) -> Result<String, String> {
     }
 }
 
-async fn local_http_get_json(host_port: &str, path: &str, dur: Duration) -> Result<Value, String> {
+async fn local_http_get_raw(
+    host_port: &str,
+    path: &str,
+    session_token: Option<&str>,
+    cookie_hdr: Option<&str>,
+    dur: Duration,
+) -> Result<(u16, Vec<u8>, Vec<String>), String> {
     let mut stream = tokio::time::timeout(dur, TcpStream::connect(host_port))
         .await
         .map_err(|_| format!("timeout connecting {host_port}"))?
         .map_err(|e| format!("connect {host_port}: {e}"))?;
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: FOSSBooks/{FOSSBOOKS_VERSION}\r\nAccept: application/json\r\nConnection: close\r\n"
     );
+    if let Some(tok) = session_token {
+        req.push_str(&format!("X-Piparr-Session-Token: {tok}\r\n"));
+    }
+    if let Some(ck) = cookie_hdr {
+        if !ck.trim().is_empty() {
+            req.push_str(&format!("Cookie: {ck}\r\n"));
+        }
+    }
+    req.push_str("\r\n");
     let raw = tokio::time::timeout(dur, async {
         stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
         let mut buf = Vec::with_capacity(32 * 1024);
@@ -630,8 +893,13 @@ async fn local_http_get_json(host_port: &str, path: &str, dur: Duration) -> Resu
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    if code != 200 {
-        return Err(format!("HTTP {code} on {path}"));
+    let mut set_cookies = Vec::new();
+    for line in hdr.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("set-cookie") {
+                set_cookies.push(v.trim().to_string());
+            }
+        }
     }
     let chunked = hdr
         .lines()
@@ -642,7 +910,7 @@ async fn local_http_get_json(host_port: &str, path: &str, dur: Duration) -> Resu
     } else {
         body_raw.to_vec()
     };
-    serde_json::from_slice::<Value>(&body).map_err(|e| format!("json {path}: {e}"))
+    Ok((code, body, set_cookies))
 }
 
 fn decode_chunked_bytes(input: &[u8]) -> Vec<u8> {

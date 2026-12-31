@@ -1,4 +1,4 @@
-pub const FOSSBOOKS_VERSION: &str = "27.001.011";
+pub const FOSSBOOKS_VERSION: &str = "27.001.012";
 pub const FOSSBOOKS_BRAND: &str = brand::SUITE_NAME;
 
 pub mod brand;
