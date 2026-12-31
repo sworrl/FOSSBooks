@@ -95,9 +95,31 @@ flowchart TD
 - `crates/fossbooks-setup`: Self-contained Windows installer (`FOSSBooks-Setup-27.001.004-x64.exe`) bundling signed executables, `.fbw` file association, shortcuts, and opt-in Windows startup (`HKCU\...\Run`).
 - `crates/fossbooks-web`: WebAssembly frontend (`wasm32-unknown-unknown`) running `fossbooks-ui` in the browser.
 
-## Download & Quick Start (Windows x64)
+## Download & Quick Start (Windows x64 & Debian / Ubuntu)
 
-1. Download `FOSSBooks-Setup-27.001.004-x64.exe` or individual binaries from [Releases](https://github.com/sworrl/FOSSBooks/releases/latest).
+### One-Line Install and Launch (via Gantry)
+
+`fossbooks-launcher` is powered by [Gantry](https://github.com/sworrl/Gantry) (`v0.3.0`) and verifies SHA-256 checksums before install:
+
+**Windows (PowerShell)**:
+
+```powershell
+$env:GANTRY_REPO="sworrl/FOSSBooks"; irm https://raw.githubusercontent.com/sworrl/Gantry/main/scripts/install.ps1 | iex
+```
+
+**Debian / Ubuntu Linux**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sworrl/Gantry/main/scripts/install.sh | bash -s -- --repo sworrl/FOSSBooks
+```
+
+To install `fossbooks`, `fossbooks-db`, and `fossbooks-launcher` as `.deb` packages via `apt`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sworrl/Gantry/main/scripts/install.sh | bash -s -- --repo sworrl/FOSSBooks --deb
+```
+
+1. Download `FOSSBooks-Setup-27.001.004-x64.exe`, Debian `.deb` packages (`fossbooks`, `fossbooks-db`, `fossbooks-launcher`), or standalone binaries from [Releases](https://github.com/sworrl/FOSSBooks/releases/latest).
 2. Run setup to install `fossbooks.exe`, `fossbooks-db.exe`, and `fossbooks-launcher.exe` into `%LOCALAPPDATA%\Programs\FOSSBooks`.
 3. Open **Onboarding & URD**, pick your industry edition, and click `Create Fresh Urðarbrunnr DB` (or import a QuickBooks `.IIF` / `QBXML` export).
 4. To explore sample data immediately without touching disk setup:
