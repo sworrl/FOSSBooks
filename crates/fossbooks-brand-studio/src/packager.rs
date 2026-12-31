@@ -258,7 +258,7 @@ fn create_zip_archive(parent_dir: &Path, folder_name: &str, dest_zip: &Path) -> 
         ps_cmd
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
             .creation_flags(CREATE_NO_WINDOW);
-        return ps_cmd.status().map(|s| s.success()).unwrap_or(false);
+        ps_cmd.status().map(|s| s.success()).unwrap_or(false)
     }
     #[cfg(not(windows))]
     {

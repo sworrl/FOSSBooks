@@ -1,7 +1,7 @@
 use crate::error::CoreError;
 use serde::{Deserialize, Serialize};
 
-/// Six unit-of-measure families matching Enterprise 24 `Data\UOMConversions.dat`.
+/// Six unit-of-measure families for inventory and ledger conversions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UomFamily {
     Count,

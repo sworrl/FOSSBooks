@@ -626,7 +626,7 @@ pub fn render_form_designer(
                         });
                         ui.label(
                             RichText::new(
-                                "Internal customer branding saves to local FOSSBooks settings; use FOSSBooks Brand Studio for standalone rebranded installers.",
+                                "Internal customer branding saves to local settings; use Merkir\u{2122} Brand Studio for standalone rebranded installers.",
                             )
                             .small()
                             .color(pal.text_muted),

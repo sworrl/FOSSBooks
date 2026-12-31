@@ -55,7 +55,7 @@ impl StartupHandle for NoopStartupHandle {
     fn list_recent(&self) -> Vec<RecentCompanyEntry> {
         vec![
             RecentCompanyEntry {
-                company_name: "Northwind Wholesale Supply".into(),
+                company_name: fossbooks_core::DEMO_COMPANY_NAME.into(),
                 file_path: r"C:\Users\DemoUser\AppData\Local\FOSSBooks\company_data\company.fbw".into(),
                 kind: CompanyFileKind::UrdFbw,
                 edition: "Manufacturing & Wholesale".into(),
@@ -69,7 +69,7 @@ impl StartupHandle for NoopStartupHandle {
                 company_name: "Demo Custody Copy (.qbw)".into(),
                 file_path: r"D:\FOSSBooks_Custody\company_copy.qbw".into(),
                 kind: CompanyFileKind::QuickBooksQbw,
-                edition: "QuickBooks Enterprise 24".into(),
+                edition: "Legacy SA17 (.qbw)".into(),
                 last_opened_at: "2026-12-01 18:30".into(),
                 multi_user_mode: false,
                 saved_username: None,
@@ -142,7 +142,7 @@ impl StartupHandle for NoopStartupHandle {
 
 pub fn infer_company_label(file_path: &str, kind: CompanyFileKind) -> String {
     if kind == CompanyFileKind::StandaloneDemo {
-        return "Northwind Wholesale Supply (Sample)".into();
+        return format!("{} (Sample)", fossbooks_core::DEMO_COMPANY_NAME);
     }
     let p = std::path::Path::new(file_path);
     p.file_stem()
@@ -274,7 +274,7 @@ impl CompanyStartupState {
 
 pub enum CompanyStartupAction {
     None,
-    OpenedCompany(CompanyOpenResult),
+    OpenedCompany(Box<CompanyOpenResult>),
     GoCreateCompany,
     GoServerAudit,
 }
@@ -622,7 +622,7 @@ pub fn render_company_startup(
                                 pal.navy_header,
                             ) {
                                 let entry = RecentCompanyEntry {
-                                    company_name: "Northwind Wholesale Supply (Sample)".into(),
+                                    company_name: format!("{} (Sample)", fossbooks_core::DEMO_COMPANY_NAME),
                                     file_path: "demo://standalone".into(),
                                     kind: CompanyFileKind::StandaloneDemo,
                                     edition: "Manufacturing & Wholesale".into(),
@@ -809,8 +809,7 @@ pub fn render_company_startup(
                     }
                     if !state.hide_dev_shortcuts
                         && state.pending_entry.kind == CompanyFileKind::QuickBooksQbw
-                    {
-                        if ui
+                        && ui
                             .add(
                                 egui::Button::new(
                                     RichText::new("Inspect Read-Only (No Login)")
@@ -821,9 +820,8 @@ pub fn render_company_startup(
                             )
                             .on_hover_text("Inspect SA17 tables read-only without authenticating")
                             .clicked()
-                        {
-                            submit_inspect_ro = true;
-                        }
+                    {
+                        submit_inspect_ro = true;
                     }
                     if ui.button("Cancel").clicked() {
                         state.login_password.clear();
@@ -843,7 +841,7 @@ pub fn render_company_startup(
                     state.status_msg = res.message.clone();
                     state.status_ok = true;
                     state.login_modal_open = false;
-                    action = CompanyStartupAction::OpenedCompany(res);
+                    action = CompanyStartupAction::OpenedCompany(Box::new(res));
                 }
                 Err(e) => {
                     state.status_msg = e;
@@ -865,7 +863,7 @@ pub fn render_company_startup(
                     state.status_ok = true;
                     state.login_modal_open = false;
                     state.refresh(startup);
-                    action = CompanyStartupAction::OpenedCompany(res);
+                    action = CompanyStartupAction::OpenedCompany(Box::new(res));
                 }
                 Err(e) => {
                     state.status_msg = e;

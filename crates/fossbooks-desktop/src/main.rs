@@ -904,7 +904,7 @@ fn main() -> eframe::Result<()> {
         !standalone && !smoke_test && screenshot_dir.is_none() && piparr_url.trim().is_empty();
 
     let bridge: Box<dyn BackendBridge> = if start_on_company_select {
-        Box::new(DisconnectedBridge::default())
+        Box::new(DisconnectedBridge)
     } else if standalone {
         Box::new(LocalDemoBridge::default())
     } else if !local_db && !piparr_url.trim().is_empty() {

@@ -133,6 +133,7 @@ fn draw_flow_segment(p: &egui::Painter, a: Pos2, b: Pos2, arrow_at_end: bool, pa
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flow_node(
     ui: &mut egui::Ui,
     center: Pos2,
@@ -591,7 +592,7 @@ pub fn render_home(
                             .show(ui, |ui| {
                                 ui.set_min_width(bal_w - 20.0);
                                 ui.label(
-                                    RichText::new("ACTIVE QUICKBOOKS USERS")
+                                    RichText::new("ACTIVE COMPANY USERS")
                                         .strong()
                                         .size(11.5)
                                         .color(pal.domain_title),

@@ -12,7 +12,7 @@ pub enum IdentitySource {
 impl IdentitySource {
     pub fn badge(self) -> &'static str {
         match self {
-            Self::QuickBooks => "QB",
+            Self::QuickBooks => "Company",
             Self::LocalActiveDirectory => "Local AD",
             Self::AzureAdEntraId => "M365 / Entra",
             Self::Merged => "Merged",

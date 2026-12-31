@@ -65,14 +65,12 @@ fn write_file_hot_swap(dest: &Path, bytes: &[u8]) -> Result<bool, String> {
                 dest.file_name().and_then(|s| s.to_str()).unwrap_or("bin")
             );
             let bak = dest.with_file_name(backup_name);
-            if dest.exists() {
-                if fs::rename(dest, &bak).is_ok() {
-                    if let Err(e) = fs::write(dest, bytes) {
-                        let _ = fs::rename(&bak, dest);
-                        return Err(format!("write {} after rename-aside (rolled back): {e}", dest.display()));
-                    }
-                    return Ok(true);
+            if dest.exists() && fs::rename(dest, &bak).is_ok() {
+                if let Err(e) = fs::write(dest, bytes) {
+                    let _ = fs::rename(&bak, dest);
+                    return Err(format!("write {} after rename-aside (rolled back): {e}", dest.display()));
                 }
+                return Ok(true);
             }
             Err(format!("write {}: {first_err}", dest.display()))
         }
@@ -284,7 +282,7 @@ Set-ItemProperty -Path "$h\Software\Classes\FOSSBooks.CompanyFile\shell\open\com
 
 $un = "$h\Software\Microsoft\Windows\CurrentVersion\Uninstall\FOSSBooks"
 New-Item -Path $un -Force | Out-Null
-Set-ItemProperty -Path $un -Name 'DisplayName' -Value 'FOSSBooks 27 Enterprise'
+Set-ItemProperty -Path $un -Name 'DisplayName' -Value 'FOSSBooks 27'
 Set-ItemProperty -Path $un -Name 'DisplayVersion' -Value $env:FB_VER
 Set-ItemProperty -Path $un -Name 'Publisher' -Value 'Falcon Technix'
 Set-ItemProperty -Path $un -Name 'DisplayIcon' -Value $env:FB_APP_ICO
@@ -337,7 +335,7 @@ if ($env:FB_INC_APP -eq '1' -and (Test-Path -LiteralPath $env:FB_APP_EXE)) {
     $s1.TargetPath = $env:FB_APP_EXE
     $s1.WorkingDirectory = $env:FB_INSTALL_ROOT
     $s1.IconLocation = "$($env:FB_APP_ICO),0"
-    $s1.Description = 'FOSSBooks Enterprise 27'
+    $s1.Description = 'FOSSBooks 27 Accounting Suite'
     $s1.Save()
 
     $s2 = $ws.CreateShortcut((Join-Path $smDir 'FOSSBooks.lnk'))
@@ -506,8 +504,8 @@ impl eframe::App for SetupWizardApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(QB_FORM_BG).inner_margin(egui::Margin::same(16)))
             .show(ctx, |ui| {
-                ui.heading("FOSSBooks Enterprise 27 Setup");
-                ui.label("Install the 64-bit desktop client and Urðarbrunnr v2 database server.");
+                ui.heading("FOSSBooks\u{2122} 27 Setup");
+                ui.label("Install the 64-bit desktop suite, Ur\u{00f0}arbrunnr\u{2122} v2 server, and Gantry\u{2122} tray updater.");
                 ui.separator();
 
                 ui.add_enabled_ui(!self.done, |ui| {
@@ -528,13 +526,13 @@ impl eframe::App for SetupWizardApp {
 
                     ui.add_space(8.0);
                     ui.strong("Components & Options:");
-                    ui.checkbox(&mut self.opts.install_desktop_client, "FOSSBooks Desktop Client (fossbooks.exe)");
-                    ui.checkbox(&mut self.opts.install_db_server, "FOSSBooks Database Server (fossbooks-db.exe)");
-                    ui.checkbox(&mut self.opts.seed_demo, "Initialize & verify Urðarbrunnr v2 wholesale demo company");
+                    ui.checkbox(&mut self.opts.install_desktop_client, "FOSSBooks\u{2122} Desktop Client (fossbooks.exe)");
+                    ui.checkbox(&mut self.opts.install_db_server, "Ur\u{00f0}arbrunnr\u{2122} Database Server (fossbooks-db.exe)");
+                    ui.checkbox(&mut self.opts.seed_demo, "Initialize & verify Ur\u{00f0}arbrunnr\u{2122} v2 sample company");
                     ui.checkbox(&mut self.opts.create_shortcuts, "Create Desktop and Start Menu shortcuts");
-                    ui.checkbox(&mut self.opts.register_windows, "Register .fbw company file association (Current User)");
-                    ui.checkbox(&mut self.opts.start_launcher_with_windows, "Start FOSSBooks Launcher with Windows (system tray updater)");
-                    ui.checkbox(&mut self.opts.launch_after, "Launch FOSSBooks after setup finishes");
+                    ui.checkbox(&mut self.opts.register_windows, "Register .fbw vault file association (Current User)");
+                    ui.checkbox(&mut self.opts.start_launcher_with_windows, "Start Gantry\u{2122} Launcher with Windows (system tray updater)");
+                    ui.checkbox(&mut self.opts.launch_after, "Launch FOSSBooks\u{2122} after setup finishes");
                 });
 
                 ui.add_space(8.0);

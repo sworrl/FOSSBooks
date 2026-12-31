@@ -424,7 +424,7 @@ pub fn render_server_audit(
             if snap.writeback_outbox.is_empty() {
                 ui.label(
                     RichText::new(
-                        "No records queued for QuickBooks write-back. Switch to 'URD-First + QB Outbox' to stage new URD entries for Piparr push.",
+                        "No records queued for legacy .QBW write-back. Switch to 'URD-First + QB Outbox' to stage new Urðarbrunnr entries for bridge push.",
                     )
                     .small()
                     .color(pal.text_muted),
@@ -489,7 +489,7 @@ pub fn render_server_audit(
             let mut u_role: String = ui
                 .ctx()
                 .data(|d| d.get_temp::<String>(u_role_id))
-                .unwrap_or_else(|| "QuickBooks User".to_string());
+                .unwrap_or_else(|| "Company User".to_string());
             let mut u_pass: String = ui
                 .ctx()
                 .data(|d| d.get_temp::<String>(u_pass_id))

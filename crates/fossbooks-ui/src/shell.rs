@@ -135,7 +135,7 @@ impl FossBooksApp {
             bridge,
             initial_theme,
             updater,
-            Box::new(NoopPrintHandle::default()),
+            Box::new(NoopPrintHandle),
         )
     }
 
@@ -160,7 +160,7 @@ impl FossBooksApp {
             initial_theme,
             updater,
             printer,
-            Box::new(NoopStartupHandle::default()),
+            Box::new(NoopStartupHandle),
             initial_branding,
             false,
         )
@@ -175,8 +175,10 @@ impl FossBooksApp {
         initial_branding: Option<FormBranding>,
         start_on_company_select: bool,
     ) -> Self {
-        let mut snap = AppSnapshot::default();
-        snap.transport = bridge.transport_kind();
+        let mut snap = AppSnapshot {
+            transport: bridge.transport_kind(),
+            ..AppSnapshot::default()
+        };
         if start_on_company_select {
             snap.metrics.company_name = "No Company Open".into();
             snap.status_message = "Sign in to a company file to begin.".into();
@@ -192,8 +194,10 @@ impl FossBooksApp {
             FormBranding::default_for_company(&snap.metrics.company_name)
         });
         let last_synced_company_name = snap.metrics.company_name.clone();
-        let mut company_startup = CompanyStartupState::default();
-        company_startup.hide_dev_shortcuts = branding_from_disk;
+        let company_startup = CompanyStartupState {
+            hide_dev_shortcuts: branding_from_disk,
+            ..CompanyStartupState::default()
+        };
         let active_tab = if start_on_company_select {
             OpenTab::CompanySelect
         } else {
@@ -628,8 +632,8 @@ impl eframe::App for FossBooksApp {
                     update_available,
                     status,
                 } => {
-                    self.updater_settings = settings;
-                    self.update_available = update_available;
+                    self.updater_settings = *settings;
+                    self.update_available = update_available.map(|r| *r);
                     self.updater_status = status;
                 }
                 UpdaterEvent::InstallFailed(msg) => {
@@ -832,11 +836,11 @@ impl eframe::App for FossBooksApp {
                                 self.active_tab = OpenTab::CompanySelect;
                                 ui.close_menu();
                             }
-                            if !self.branding_from_disk {
-                                if ui.button("Create New Company (Onboarding)...").clicked() {
-                                    self.open_tab(OpenTab::Onboarding);
-                                    ui.close_menu();
-                                }
+                            if !self.branding_from_disk
+                                && ui.button("Create New Company (Onboarding)...").clicked()
+                            {
+                                self.open_tab(OpenTab::Onboarding);
+                                ui.close_menu();
                             }
                         });
                         ui.menu_button("View", |ui| {
@@ -855,7 +859,7 @@ impl eframe::App for FossBooksApp {
                             });
                         });
                         ui.menu_button("Help", |ui| {
-                            if ui.button("Open FOSSBooks Launcher (Tray Updater)...").clicked() {
+                            if ui.button("Open Gantry\u{2122} Launcher (Tray Updater)...").clicked() {
                                 match self.updater.open_tray_launcher() {
                                     Ok(msg) => self.snap.status_message = msg,
                                     Err(e) => self.snap.status_message = format!("Launcher: {e}"),
@@ -880,7 +884,7 @@ impl eframe::App for FossBooksApp {
                             ui.close_menu();
                         }
                         if ui.button("Close Company / Switch Company...").clicked() {
-                            self.bridge = Box::new(DisconnectedBridge::default());
+                            self.bridge = Box::new(DisconnectedBridge);
                             self.snap = AppSnapshot::default();
                             self.snap.metrics.company_name = "No Company Open".into();
                             self.snap.status_message = "Company closed. Sign in to open a company file.".into();
@@ -1045,7 +1049,7 @@ impl eframe::App for FossBooksApp {
                             ui.close_menu();
                         }
                     });
-                    ui.menu_button("Mfg & Whsle", |ui| {
+                    ui.menu_button("Operations", |ui| {
                         if ui.button("Create Quotes (Estimates)").clicked() {
                             self.open_tab(OpenTab::SalesOrders);
                             ui.close_menu();
@@ -1234,7 +1238,7 @@ impl eframe::App for FossBooksApp {
                         }
                     });
                     ui.menu_button("Help", |ui| {
-                        if ui.button("Open FOSSBooks Launcher (Tray Updater)...").clicked() {
+                        if ui.button("Open Gantry\u{2122} Launcher (Tray Updater)...").clicked() {
                             match self.updater.open_tray_launcher() {
                                 Ok(msg) => self.snap.status_message = msg,
                                 Err(e) => self.snap.status_message = format!("Launcher: {e}"),
@@ -1246,7 +1250,7 @@ impl eframe::App for FossBooksApp {
                             self.updater.check_now(self.updater_settings.clone());
                             ui.close_menu();
                         }
-                        if ui.button("About FOSSBooks 27...").clicked() {
+                        if ui.button(format!("About {}...", self.branding.effective_app_name())).clicked() {
                             self.about_modal_open = true;
                             ui.close_menu();
                         }
@@ -1557,17 +1561,16 @@ impl eframe::App for FossBooksApp {
                                         if resp.clicked() {
                                             self.active_tab = t.clone();
                                         }
-                                        if t != OpenTab::Home {
-                                            if ui
+                                        if t != OpenTab::Home
+                                            && ui
                                                 .add(
                                                     egui::Button::new(RichText::new("x").small().color(pal.navy_text_muted))
                                                         .frame(false)
                                                         .min_size(Vec2::new(18.0, 18.0)),
                                                 )
                                                 .clicked()
-                                            {
-                                                self.close_tab(&t);
-                                            }
+                                        {
+                                            self.close_tab(&t);
                                         }
                                     });
                                 }
@@ -1658,17 +1661,15 @@ impl eframe::App for FossBooksApp {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if self.active_tab != OpenTab::Home
                                     && !(auth_locked && self.active_tab == OpenTab::CompanySelect)
-                                {
-                                    if ui
+                                    && ui
                                         .add(
                                             egui::Button::new(RichText::new(" X ").small().strong())
                                                 .min_size(Vec2::new(24.0, 18.0)),
                                         )
                                         .clicked()
-                                    {
-                                        let cur = self.active_tab.clone();
-                                        self.close_tab(&cur);
-                                    }
+                                {
+                                    let cur = self.active_tab.clone();
+                                    self.close_tab(&cur);
                                 }
                                 if !auth_locked && (is_live_vpn || self.snap.write_guard_read_only) {
                                     let (badge_txt, badge_bg) = if self.snap.write_guard_read_only {
@@ -2337,7 +2338,7 @@ impl eframe::App for FossBooksApp {
 
         if self.updater_modal_open {
             let mut open = self.updater_modal_open;
-            egui::Window::new("FOSSBooks Updater (Cleanroom Release Channel)")
+            egui::Window::new("Gantry\u{2122} Updater (Signed Release Channel)")
                 .open(&mut open)
                 .collapsible(false)
                 .default_width(540.0)
@@ -2420,7 +2421,7 @@ impl eframe::App for FossBooksApp {
                             Err(e) => self.updater_status = format!("Startup error: {e}"),
                         }
                     }
-                    if ui.button("Open FOSSBooks Launcher").clicked() {
+                    if ui.button("Open Gantry\u{2122} Launcher").clicked() {
                         match self.updater.open_tray_launcher() {
                             Ok(msg) => self.updater_status = msg,
                             Err(e) => self.updater_status = format!("Launcher error: {e}"),
@@ -2449,11 +2450,32 @@ impl eframe::App for FossBooksApp {
                         ui.vertical(|ui| {
                             ui.heading(format!("{app_label} ({FOSSBOOKS_VERSION})"));
                             ui.label("64-bit Rust Accounting & Wholesale Suite");
-                            ui.label("Publisher: Falcon Technix");
+                            ui.label(format!("Publisher: {}", fossbooks_core::PUBLISHER_TM));
                             ui.label("License: AGPL-3.0-or-later");
-                            ui.label("Storage: Urðarbrunnr v2 (redb + XChaCha20 + SHA-512)");
+                            ui.label(format!(
+                                "Ledger Core: {} | Print: {}",
+                                fossbooks_core::LEDGER_CORE_TM,
+                                fossbooks_core::PRINT_ENGINE_TM
+                            ));
+                            ui.label(format!(
+                                "Storage: {} v2 | RPC: {} | Updater: {}",
+                                fossbooks_core::STORAGE_ENGINE_TM,
+                                fossbooks_core::RPC_PROTOCOL_TM,
+                                fossbooks_core::LAUNCHER_TM
+                            ));
                             ui.label(format!("Active Source: {}", self.snap.transport.label()));
                             ui.label(format!("Theme Mode: {}", self.theme_mode.label()));
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(fossbooks_core::TRADEMARK_NOTICE)
+                                    .small()
+                                    .color(pal.text_muted),
+                            );
+                            ui.label(
+                                RichText::new(fossbooks_core::THIRD_PARTY_DISCLAIMER)
+                                    .small()
+                                    .color(pal.text_muted),
+                            );
                         });
                     });
                 });

@@ -213,9 +213,9 @@ impl StartupHandle for NativeStartupHandle {
                     file_path: path,
                     kind: CompanyFileKind::QuickBooksQbw,
                     edition: if !self.defaults.piparr_url.trim().is_empty() {
-                        "Live QB + Urðarbrunnr Hybrid".into()
+                        "Live Mirror + Urðarbrunnr Hybrid".into()
                     } else {
-                        "QuickBooks (.qbw)".into()
+                        "Legacy Accounting (.qbw)".into()
                     },
                     last_opened_at: "Default".into(),
                     multi_user_mode: true,
@@ -472,8 +472,8 @@ impl StartupHandle for NativeStartupHandle {
             let script = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.OpenFileDialog
-$d.Title = 'Open Company File or Read-Only QuickBooks Copy'
-$d.Filter = 'All Company Files (*.fbw;*.qbw;*.adr;*.iif;*.xml)|*.fbw;*.qbw;*.adr;*.iif;*.xml|Urðarbrunnr (*.fbw)|*.fbw|QuickBooks (*.qbw;*.adr)|*.qbw;*.adr|All Files (*.*)|*.*'
+$d.Title = 'Open Company File or Read-Only .QBW Copy'
+$d.Filter = 'All Company Files (*.fbw;*.qbw;*.adr;*.iif;*.xml)|*.fbw;*.qbw;*.adr;*.iif;*.xml|Urðarbrunnr (*.fbw)|*.fbw|Legacy Accounting (*.qbw;*.adr)|*.qbw;*.adr|All Files (*.*)|*.*'
 if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     Write-Output $d.FileName
 }
@@ -795,7 +795,7 @@ impl BackendBridge for QbwReadOnlyBridge {
         } else {
             probe
                 .map(|p| p.format_version.clone())
-                .unwrap_or_else(|| "QuickBooks (.qbw) Read-Only".into())
+                .unwrap_or_else(|| "Legacy Accounting (.qbw) Read-Only".into())
         };
         let ro_note = format!(
             "Read-Only Native SA17 .qbw ({}): 0 bytes written to '{}'",
@@ -1026,7 +1026,7 @@ impl BackendBridge for QbwReadOnlyBridge {
                 ) {
                     Ok(login) => RpcResponse::AuthenticatedUser(CompanyUserAccount {
                         username: login.username,
-                        role: "QuickBooks User".into(),
+                        role: "Company User".into(),
                         is_active: true,
                         has_password: login.password_verified,
                         auth_origin: login.auth_method,
@@ -1058,7 +1058,7 @@ impl BackendBridge for QbwReadOnlyBridge {
                         let ok = failures == 0 && checked > 0;
                         RpcResponse::VerifyDataReport(VerifyDataReport {
                             ok,
-                            store_kind: "QuickBooks Native SA17 (.qbw Read-Only)".into(),
+                            store_kind: "Read-Only SA17 (.qbw) Interop".into(),
                             entities_checked: entities,
                             journals_checked: self.dataset.audit_entries.len() as u64,
                             pages_or_entries_checked: checked,
@@ -1126,7 +1126,7 @@ impl BackendBridge for QbwReadOnlyBridge {
                         entra_count: 0,
                         merged_count: count,
                         note: format!(
-                            "Extracted {count} QuickBooks usernames directly from SA17 (.qbw UserCount={}).",
+                            "Extracted {count} company usernames directly from SA17 (.qbw UserCount={}).",
                             self.dataset.user_count_in_file
                         ),
                     },
@@ -1216,7 +1216,7 @@ impl BackendBridge for QbwReadOnlyBridge {
             | RpcRequest::SignOutEntra => RpcResponse::Ack,
             _ => RpcResponse::Error {
                 code: 403,
-                message: "Read-only QuickBooks (.qbw) mode: zero bytes written. Import or create an Urðarbrunnr (.fbw) file in Onboarding to edit.".into(),
+                message: "Read-only .qbw mode: zero bytes written. Import or create an Urðarbrunnr (.fbw) vault in Onboarding to edit.".into(),
             },
         };
         self.queue.push(resp);

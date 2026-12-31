@@ -116,6 +116,7 @@ fn site_entry(id: &str, name: &str, desc: &str) -> InventorySite {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn starter_item(
     id: &str,
     name: &str,
@@ -671,56 +672,6 @@ pub fn starter_items_for_edition(edition: CompanyEdition) -> Vec<Item> {
     }
 }
 
-#[cfg(test)]
-mod edition_tests {
-    use super::*;
-    use std::collections::HashSet;
-
-    #[test]
-    fn all_seven_editions_produce_valid_coas_and_starters() {
-        let editions = CompanyEdition::all();
-        assert_eq!(editions.len(), 7);
-        for &ed in editions {
-            let coa = coa_for_edition(ed);
-            assert!(coa.len() >= 15, "{:?} COA too small", ed);
-            let ids: HashSet<&str> = coa.iter().map(|a| a.list_id.as_str()).collect();
-            for a in &coa {
-                assert_eq!(a.balance, Money::ZERO, "{:?} account {} should start at zero", ed, a.name);
-            }
-            assert!(!classes_for_edition(ed).is_empty(), "{:?} needs starter classes", ed);
-            assert!(!sites_for_edition(ed).is_empty(), "{:?} needs starter sites", ed);
-            let items = starter_items_for_edition(ed);
-            assert!(items.len() >= 3, "{:?} needs at least 3 starter items", ed);
-            for it in &items {
-                assert!(
-                    ids.contains(it.income_account_id.as_str()),
-                    "{:?} item {} references missing income_account_id {}",
-                    ed,
-                    it.name,
-                    it.income_account_id
-                );
-                assert!(
-                    ids.contains(it.cogs_account_id.as_str()),
-                    "{:?} item {} references missing cogs_account_id {}",
-                    ed,
-                    it.name,
-                    it.cogs_account_id
-                );
-                if !it.asset_account_id.is_empty() {
-                    assert!(
-                        ids.contains(it.asset_account_id.as_str()),
-                        "{:?} item {} references missing asset_account_id {}",
-                        ed,
-                        it.name,
-                        it.asset_account_id
-                    );
-                }
-            }
-            assert_eq!(CompanyEdition::from_str_loose(ed.label()), ed);
-        }
-    }
-}
-
 fn acct(id: &str, num: &str, name: &str, ty: AccountType, desc: &str, bal_cents: i64) -> Account {
     Account {
         list_id: id.into(),
@@ -735,7 +686,7 @@ fn acct(id: &str, num: &str, name: &str, ty: AccountType, desc: &str, bal_cents:
     }
 }
 
-/// Wholesale & Manufacturing starter Chart of Accounts from Enterprise 24 `StarterFiles.dat` & `coa.dat`.
+/// Wholesale & Manufacturing starter Chart of Accounts.
 pub fn wholesale_coa_starter() -> Vec<Account> {
     vec![
         acct("acct-checking", "10100", "Operating Checking", AccountType::Bank, "Primary wholesale operating checking", 48_250_000),
@@ -772,35 +723,35 @@ pub fn demo_dataset() -> CompanySeed {
         Customer {
             list_id: "cust-001".into(),
             edit_sequence: 1,
-            name: "Allegheny Valley Market".into(),
-            full_name: "Allegheny Valley Market".into(),
-            company_name: "Allegheny Valley Market LLC".into(),
-            phone: "412-555-0142".into(),
-            alt_phone: "412-555-0199".into(),
-            email: "ap@alleghenymarket.example".into(),
+            name: "Cedar Creek Market".into(),
+            full_name: "Cedar Creek Market".into(),
+            company_name: "Cedar Creek Market LLC".into(),
+            phone: "555-0142".into(),
+            alt_phone: "555-0199".into(),
+            email: "ap@cedarcreek.example".into(),
             contact: "Marco Bellini".into(),
             bill_address: Address {
-                addr1: "1420 Penn Ave".into(),
+                addr1: "1420 Commerce Ave".into(),
                 addr2: "".into(),
-                city: "Pittsburgh".into(),
-                state: "PA".into(),
-                postal_code: "15222".into(),
+                city: "Springfield".into(),
+                state: "OH".into(),
+                postal_code: "45502".into(),
                 country: "USA".into(),
             },
             ship_address: Address {
-                addr1: "1420 Penn Ave Dock B".into(),
+                addr1: "1420 Commerce Ave Dock B".into(),
                 addr2: "Gate Code 4412".into(),
-                city: "Pittsburgh".into(),
-                state: "PA".into(),
-                postal_code: "15222".into(),
+                city: "Springfield".into(),
+                state: "OH".into(),
+                postal_code: "45502".into(),
                 country: "USA".into(),
             },
             terms_id: Some("term-net14".into()),
             terms_name: "Net 14".into(),
             price_level_id: Some("pl-tier-a".into()),
             price_level_name: "Tier A Wholesale (-5%)".into(),
-            sales_rep: "JM".into(),
-            resale_number: "PA-884120".into(),
+            sales_rep: "AM".into(),
+            resale_number: "RS-884120".into(),
             credit_limit: Money(2_500_000),
             balance: Money(428_400),
             customer_type: "Independent Grocer".into(),
@@ -810,34 +761,34 @@ pub fn demo_dataset() -> CompanySeed {
         Customer {
             list_id: "cust-002".into(),
             edit_sequence: 1,
-            name: "Monongahela School District".into(),
-            full_name: "Monongahela School District".into(),
-            company_name: "Monongahela Area SD Foodservice".into(),
-            phone: "412-555-0177".into(),
+            name: "Oakridge School District".into(),
+            full_name: "Oakridge School District".into(),
+            company_name: "Oakridge Area SD Foodservice".into(),
+            phone: "555-0177".into(),
             alt_phone: "".into(),
-            email: "nutrition@monongahelasd.example".into(),
+            email: "nutrition@oakridgesd.example".into(),
             contact: "Sandra Miller".into(),
             bill_address: Address {
                 addr1: "880 Schoolhouse Rd".into(),
                 addr2: "".into(),
-                city: "Pittsburgh".into(),
-                state: "PA".into(),
-                postal_code: "15222".into(),
+                city: "Springfield".into(),
+                state: "OH".into(),
+                postal_code: "45502".into(),
                 country: "USA".into(),
             },
             ship_address: Address {
                 addr1: "880 Schoolhouse Rd Cafeteria Rear".into(),
                 addr2: "".into(),
-                city: "Pittsburgh".into(),
-                state: "PA".into(),
-                postal_code: "15034".into(),
+                city: "Springfield".into(),
+                state: "OH".into(),
+                postal_code: "45503".into(),
                 country: "USA".into(),
             },
             terms_id: Some("term-net30".into()),
             terms_name: "Net 30".into(),
             price_level_id: Some("pl-contract".into()),
             price_level_name: "District Contract (-8%)".into(),
-            sales_rep: "RD".into(),
+            sales_rep: "ST".into(),
             resale_number: "EXEMPT-GOV".into(),
             credit_limit: Money(10_000_000),
             balance: Money(615_000),
@@ -848,35 +799,35 @@ pub fn demo_dataset() -> CompanySeed {
         Customer {
             list_id: "cust-003".into(),
             edit_sequence: 1,
-            name: "Three Rivers Bistro Group".into(),
-            full_name: "Three Rivers Bistro Group".into(),
-            company_name: "Three Rivers Hospitality Inc.".into(),
-            phone: "412-555-0118".into(),
+            name: "Harborview Bistro Group".into(),
+            full_name: "Harborview Bistro Group".into(),
+            company_name: "Harborview Hospitality Inc.".into(),
+            phone: "555-0118".into(),
             alt_phone: "".into(),
-            email: "receiving@threerivers.example".into(),
+            email: "receiving@harborview.example".into(),
             contact: "Devon Brooks".into(),
             bill_address: Address {
                 addr1: "211 Market St".into(),
                 addr2: "".into(),
-                city: "Pittsburgh".into(),
-                state: "PA".into(),
-                postal_code: "15222".into(),
+                city: "Springfield".into(),
+                state: "OH".into(),
+                postal_code: "45502".into(),
                 country: "USA".into(),
             },
             ship_address: Address {
                 addr1: "211 Market St Alley Receiving".into(),
                 addr2: "".into(),
-                city: "Pittsburgh".into(),
-                state: "PA".into(),
-                postal_code: "15222".into(),
+                city: "Springfield".into(),
+                state: "OH".into(),
+                postal_code: "45502".into(),
                 country: "USA".into(),
             },
             terms_id: Some("term-net14".into()),
             terms_name: "Net 14".into(),
             price_level_id: None,
             price_level_name: "Standard Wholesale".into(),
-            sales_rep: "JM".into(),
-            resale_number: "PA-391004".into(),
+            sales_rep: "AM".into(),
+            resale_number: "RS-391004".into(),
             credit_limit: Money(1_500_000),
             balance: Money(241_100),
             customer_type: "Restaurant".into(),
@@ -889,21 +840,21 @@ pub fn demo_dataset() -> CompanySeed {
         Vendor {
             list_id: "vend-001".into(),
             edit_sequence: 1,
-            name: "Del Monte Fresh Produce".into(),
-            company_name: "Del Monte Fresh Produce NA".into(),
+            name: "Suncrest Growers Co-op".into(),
+            company_name: "Suncrest Growers Co-op NA".into(),
             phone: "800-555-0133".into(),
-            email: "ar@delmonte.example".into(),
+            email: "ar@suncrestgrowers.example".into(),
             contact: "Wholesale Desk".into(),
             address: Address {
-                addr1: "241 Sevilla Ave".into(),
+                addr1: "241 Grove Ave".into(),
                 addr2: "".into(),
-                city: "Coral Gables".into(),
+                city: "Lakeland".into(),
                 state: "FL".into(),
-                postal_code: "33134".into(),
+                postal_code: "33801".into(),
                 country: "USA".into(),
             },
             terms_name: "Net 21".into(),
-            account_number: "NW-4091".into(),
+            account_number: "KR-4091".into(),
             balance: Money(380_000),
             is_1099: false,
             is_active: true,
@@ -911,21 +862,21 @@ pub fn demo_dataset() -> CompanySeed {
         Vendor {
             list_id: "vend-002".into(),
             edit_sequence: 1,
-            name: "Keystone Dairy Cooperative".into(),
-            company_name: "Keystone Dairy Cooperative".into(),
-            phone: "724-555-0161".into(),
-            email: "orders@keystonedairy.example".into(),
+            name: "Meadowbrook Dairy Co-op".into(),
+            company_name: "Meadowbrook Dairy Cooperative".into(),
+            phone: "555-0161".into(),
+            email: "orders@meadowbrookdairy.example".into(),
             contact: "Hannah Price".into(),
             address: Address {
                 addr1: "501 Creamery Ln".into(),
                 addr2: "".into(),
-                city: "Greensburg".into(),
-                state: "PA".into(),
-                postal_code: "15601".into(),
+                city: "Dayton".into(),
+                state: "OH".into(),
+                postal_code: "45402".into(),
                 country: "USA".into(),
             },
             terms_name: "Net 14".into(),
-            account_number: "KDC-112".into(),
+            account_number: "MDC-112".into(),
             balance: Money(238_000),
             is_1099: false,
             is_active: true,
@@ -1083,14 +1034,14 @@ pub fn demo_dataset() -> CompanySeed {
                 due_date: Some(d(2026, 12, 15)),
                 ship_date: Some(d(2026, 12, 1)),
                 entity_id: "cust-001".into(),
-                entity_name: "Allegheny Valley Market".into(),
+                entity_name: "Cedar Creek Market".into(),
                 account_id: "acct-ar".into(),
                 class_name: "Wholesale".into(),
-                po_number: "AVM-8821".into(),
+                po_number: "CCM-8821".into(),
                 terms_name: "Net 14".into(),
-                sales_rep: "JM".into(),
+                sales_rep: "AM".into(),
                 ship_via: "Company Fleet 04".into(),
-                fob: "Pittsburgh".into(),
+                fob: "Origin".into(),
                 memo: "Morning produce drop".into(),
                 created_at: now,
                 updated_at: now,
@@ -1165,14 +1116,14 @@ pub fn demo_dataset() -> CompanySeed {
                 due_date: Some(d(2026, 12, 30)),
                 ship_date: Some(d(2026, 11, 30)),
                 entity_id: "cust-002".into(),
-                entity_name: "Monongahela School District".into(),
+                entity_name: "Oakridge School District".into(),
                 account_id: "acct-ar".into(),
                 class_name: "Institutional".into(),
-                po_number: "MSD-2026-419".into(),
+                po_number: "OSD-2026-419".into(),
                 terms_name: "Net 30".into(),
-                sales_rep: "RD".into(),
+                sales_rep: "ST".into(),
                 ship_via: "Company Fleet 02".into(),
-                fob: "Pittsburgh".into(),
+                fob: "Origin".into(),
                 memo: "Weekly cafeteria pack".into(),
                 created_at: now,
                 updated_at: now,
@@ -1219,7 +1170,7 @@ pub fn demo_dataset() -> CompanySeed {
             total: Money(615_000),
             applied_payments: Money::ZERO,
             balance_remaining: Money(615_000),
-            customer_message: "Remit to Northwind Wholesale Supply.".into(),
+            customer_message: "Remit to Kestrel Ridge Supply.".into(),
             source_sales_order_id: None,
         },
     ];
@@ -1234,14 +1185,14 @@ pub fn demo_dataset() -> CompanySeed {
             due_date: Some(d(2026, 12, 2)),
             ship_date: Some(d(2026, 12, 2)),
             entity_id: "cust-003".into(),
-            entity_name: "Three Rivers Bistro Group".into(),
+            entity_name: "Harborview Bistro Group".into(),
             account_id: String::new(),
             class_name: "Wholesale".into(),
-            po_number: "TRB-904".into(),
+            po_number: "HBG-904".into(),
             terms_name: "Net 14".into(),
-            sales_rep: "JM".into(),
+            sales_rep: "AM".into(),
             ship_via: "Company Fleet 01".into(),
-            fob: "Pittsburgh".into(),
+            fob: "Origin".into(),
             memo: "Wednesday morning route".into(),
             created_at: now,
             updated_at: now,
@@ -1297,14 +1248,14 @@ pub fn demo_dataset() -> CompanySeed {
             due_date: Some(d(2026, 12, 3)),
             ship_date: Some(d(2026, 12, 3)),
             entity_id: "vend-001".into(),
-            entity_name: "Del Monte Fresh Produce".into(),
+            entity_name: "Suncrest Growers Co-op".into(),
             account_id: String::new(),
             class_name: "Wholesale".into(),
             po_number: "PO-5518".into(),
             terms_name: "Net 21".into(),
             sales_rep: "".into(),
             ship_via: "Reefer LTL".into(),
-            fob: "Wilmington Port".into(),
+            fob: "Origin Port".into(),
             memo: "Replenish Cooler 1 + Ripening Room B".into(),
             created_at: now,
             updated_at: now,
@@ -1312,11 +1263,11 @@ pub fn demo_dataset() -> CompanySeed {
         },
         vendor_address: vendors[0].address.clone(),
         ship_to_address: Address {
-            addr1: "203 Washington Ave".into(),
+            addr1: "203 Distribution Way".into(),
             addr2: "".into(),
-            city: "Pittsburgh".into(),
-            state: "PA".into(),
-            postal_code: "15222".into(),
+            city: "Springfield".into(),
+            state: "OH".into(),
+            postal_code: "45502".into(),
             country: "USA".into(),
         },
         lines: vec![LineItem {
@@ -1339,8 +1290,8 @@ pub fn demo_dataset() -> CompanySeed {
     }];
 
     CompanySeed {
-        company_name: "Northwind Wholesale Supply (FOSSBooks)".into(),
-        edition: "Enterprise Manufacturing & Wholesale 24.0 Compatible".into(),
+        company_name: format!("{} ({})", crate::brand::DEMO_COMPANY_NAME, crate::brand::SUITE_NAME),
+        edition: "FOSSBooks 27 Manufacturing & Wholesale".into(),
         accounts: wholesale_coa_starter(),
         terms: vec![
             Terms { list_id: "term-cod".into(), name: "Due on receipt".into(), net_days: 0, discount_pct_bps: 0, discount_days: 0, is_active: true },
@@ -1354,7 +1305,7 @@ pub fn demo_dataset() -> CompanySeed {
         ],
         tax_codes: vec![
             SalesTaxCode { list_id: "tax-non".into(), name: "Non".into(), description: "Non-Taxable Resale / Food".into(), is_taxable: false, rate_bps: 0 },
-            SalesTaxCode { list_id: "tax-pa7".into(), name: "Tax".into(), description: "Allegheny County 7%".into(), is_taxable: true, rate_bps: 700 },
+            SalesTaxCode { list_id: "tax-std7".into(), name: "Tax".into(), description: "State Sales Tax 7%".into(), is_taxable: true, rate_bps: 700 },
         ],
         classes: vec![
             Class { list_id: "cls-whsl".into(), name: "Wholesale".into(), full_name: "Wholesale".into(), is_active: true },
@@ -1376,5 +1327,61 @@ pub fn demo_dataset() -> CompanySeed {
         payments: vec![],
         purchase_orders,
         bills: vec![],
+    }
+}
+
+#[cfg(test)]
+mod edition_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn all_seven_editions_produce_valid_coas_and_starters() {
+        let editions = CompanyEdition::all();
+        assert_eq!(editions.len(), 7);
+        for &ed in editions {
+            let coa = coa_for_edition(ed);
+            assert!(coa.len() >= 15, "{:?} COA too small", ed);
+            let ids: HashSet<&str> = coa.iter().map(|a| a.list_id.as_str()).collect();
+            for a in &coa {
+                assert_eq!(
+                    a.balance,
+                    Money::ZERO,
+                    "{:?} account {} should start at zero",
+                    ed,
+                    a.name
+                );
+            }
+            assert!(!classes_for_edition(ed).is_empty(), "{:?} needs starter classes", ed);
+            assert!(!sites_for_edition(ed).is_empty(), "{:?} needs starter sites", ed);
+            let items = starter_items_for_edition(ed);
+            assert!(items.len() >= 3, "{:?} needs at least 3 starter items", ed);
+            for it in &items {
+                assert!(
+                    ids.contains(it.income_account_id.as_str()),
+                    "{:?} item {} references missing income_account_id {}",
+                    ed,
+                    it.name,
+                    it.income_account_id
+                );
+                assert!(
+                    ids.contains(it.cogs_account_id.as_str()),
+                    "{:?} item {} references missing cogs_account_id {}",
+                    ed,
+                    it.name,
+                    it.cogs_account_id
+                );
+                if !it.asset_account_id.is_empty() {
+                    assert!(
+                        ids.contains(it.asset_account_id.as_str()),
+                        "{:?} item {} references missing asset_account_id {}",
+                        ed,
+                        it.name,
+                        it.asset_account_id
+                    );
+                }
+            }
+            assert_eq!(CompanyEdition::from_str_loose(ed.label()), ed);
+        }
     }
 }

@@ -1,12 +1,12 @@
-# FOSSBooks 27
+# FOSSBooks™ 27
 
 ![FOSSBooks 27 Hero Banner](docs/images/hero-banner.png)
 
-FOSSBooks (`27.001.009`) is a 64-bit pure-Rust double-entry accounting, multi-site inventory, and multi-user ERP suite designed as an on-premise replacement for legacy 32-bit QuickBooks Enterprise Desktop installations.
+FOSSBooks (`27.001.011`) is a 64-bit pure-Rust double-entry accounting, multi-site inventory, and multi-user suite built by Falcon Technix for on-premise deployments.
 
-New downloads work standalone out of the box with zero external database dependencies, supporting seven QuickBooks-style industry editions alongside `.IIF` and `QBXML` import, deterministic PDF 1.4 / Win32 GDI printing, team chat record handoffs, and a GitHub-backed Windows tray updater.
+New downloads work standalone out of the box with zero external database dependencies, combining the **Vogur™** accounting core, **Urðarbrunnr™** encrypted database server, **Fjölsviðr™** signed RPC layer, **Ristill™** deterministic PDF 1.4 / Win32 GDI print engine, **Merkir™** white-label brand studio, and **Gantry™** signed tray updater, alongside `.IIF`, `QBXML`, and read-only `.QBW` data migration.
 
-> Full onboarding walkthrough: [docs/ONBOARDING.md](docs/ONBOARDING.md) | White-label SDK & customer branding: [docs/BRANDING_SDK.md](docs/BRANDING_SDK.md) | Latest installer & binaries: [Releases (`v27.001.009`)](https://github.com/sworrl/FOSSBooks/releases/latest)
+> Onboarding walkthrough: [docs/ONBOARDING.md](docs/ONBOARDING.md) | White-label SDK: [docs/BRANDING_SDK.md](docs/BRANDING_SDK.md) | Trademark policy: [TRADEMARKS.md](TRADEMARKS.md) | Latest binaries: [Releases (`v27.001.011`)](https://github.com/sworrl/FOSSBooks/releases/latest)
 
 ## Supported Industry Editions
 
@@ -36,10 +36,10 @@ flowchart TD
         L["fossbooks-launcher.exe (Windows Tray Updater)"]
     end
 
-    subgraph Shared["Shared Domain, Print & Wire Protocol"]
-        C["fossbooks-core (Money i64 Ledger + 7 Editions)"]
-        P["fossbooks-print (PDF 1.4 + Win32 winspool)"]
-        R["fossbooks-proto (Fjolsvior HMAC-SHA512 RPC)"]
+    subgraph Shared["Shared Core, Print & Wire Protocol"]
+        C["Vogur (fossbooks-core: Money i64 Ledger + 7 Editions)"]
+        P["Ristill (fossbooks-print: PDF 1.4 + Win32 winspool)"]
+        R["Fjölsviðr (fossbooks-proto: HMAC-SHA512 RPC)"]
     end
 
     subgraph Storage["Urðarbrunnr Storage & Optional Bridge"]
@@ -64,7 +64,7 @@ flowchart TD
 ### Per-User Company Startup & Safe `.qbw` Probe
 ![FOSSBooks Company Startup & RDS Login](docs/screenshots/company-startup-dark.png)
 
-### Multi-Edition Onboarding (Fresh Urðarbrunnr or QuickBooks Import)
+### Multi-Edition Onboarding (Fresh Urðarbrunnr or Legacy File Import)
 ![FOSSBooks Onboarding & Editions](docs/screenshots/onboarding-dark.png)
 
 ### Home Workflow (Dark & Light Themes)
@@ -77,23 +77,23 @@ flowchart TD
 ![FOSSBooks Print Preview](docs/screenshots/print-preview-dark.png)
 ![FOSSBooks Report Center](docs/screenshots/reports-dark.png)
 
-### FOSSBooks Launcher & Brand Studio SDK
+### Gantry™ Launcher & Merkir™ Brand Studio
 ![FOSSBooks Launcher](docs/screenshots/launcher.png)
 ![FOSSBooks Brand Studio SDK](docs/screenshots/brand-studio-dark.png)
 
-## Workspace Crates
+## Workspace Crates & Brand Architecture
 
-- `crates/fossbooks-core`: Fixed-point `Money(i64)` cents, double-entry ledger posting (`post_invoice`, `post_receive_payment`, `save_sales_order`, `save_purchase_order`, `post_bill`, `pay_bills`, `post_check`, `post_deposit`, `adjust_inventory`, `build_assembly`, `post_journal_entry`), UOM conversions, BOM assemblies, all 7 QuickBooks-style editions, and 15 financial/inventory reports.
-- `crates/fossbooks-urd`: Urðarbrunnr v2 encrypted storage backed by `redb`, Windows DPAPI machine-scope master key (`D:P(A;;FA;;;SY)(A;;FA;;;BA)`), HKDF-SHA512 subkeys, XChaCha20-Poly1305 AEAD records, SHA-512 hash-chained audit ledger, decrypt-verified backups, `.IIF` / `QBXML` importer, and fresh company seeding.
-- `crates/fossbooks-proto`: Shared RPC protocol, length-prefixed framing, and Fjölsviðr HMAC-SHA512 request signing with replay protection.
-- `crates/fossbooks-db`: Multi-user database daemon (`fossbooks-db.exe`) serving Windows RDS sessions over Named Pipe (`\\.\pipe\fossbooks-db`), LAN clients over signed TCP (`127.0.0.1:24840`), and browser clients over HTTP/JSON-RPC + WebSocket (`127.0.0.1:24841`).
-- `crates/fossbooks-print`: Deterministic 72pt PDF 1.4 layout engine and direct Windows GDI printing (`winspool.drv`) for invoices, sales orders, purchase orders, checks, pick lists, customer statements, and multi-page financial reports.
+- `crates/fossbooks-core` (**Vogur™**): Fixed-point `Money(i64)` cents, double-entry ledger posting (`post_invoice`, `post_receive_payment`, `save_sales_order`, `save_purchase_order`, `post_bill`, `pay_bills`, `post_check`, `post_deposit`, `adjust_inventory`, `build_assembly`, `post_journal_entry`), UOM conversions, BOM assemblies, all 7 industry editions, and 15 financial/inventory reports.
+- `crates/fossbooks-urd` (**Urðarbrunnr™ Engine**): Encrypted storage backed by `redb`, Windows DPAPI machine-scope master key (`D:P(A;;FA;;;SY)(A;;FA;;;BA)`), HKDF-SHA512 subkeys, XChaCha20-Poly1305 AEAD records, SHA-512 hash-chained audit ledger, decrypt-verified backups, `.IIF` / `QBXML` / `.QBW` read-only migration, and fresh company seeding.
+- `crates/fossbooks-proto` (**Fjölsviðr™ RPC**): Shared RPC protocol, length-prefixed framing, and HMAC-SHA512 request signing with replay protection.
+- `crates/fossbooks-db` (**Urðarbrunnr™ Server**): Multi-user database daemon (`fossbooks-db.exe`) serving Windows RDS sessions over Named Pipe (`\\.\pipe\fossbooks-db`), LAN clients over TCP (`127.0.0.1:24840`), and browser clients over HTTP/JSON-RPC + WebSocket (`127.0.0.1:24841`).
+- `crates/fossbooks-print` (**Ristill™ Print Engine**): Deterministic 72pt PDF 1.4 layout engine and direct Windows GDI printing (`winspool.drv`) for invoices, sales orders, purchase orders, checks, pick lists, customer statements, and multi-page financial reports.
 - `crates/fossbooks-ui`: Shared `egui` interface across desktop and WebAssembly with Dark, Light, System, and Auto Day/Night themes, custom frameless title bar, page-fit Print Preview modal, Team Chat & handoffs, and Onboarding.
-- `crates/fossbooks-desktop`: 64-bit desktop binary (`fossbooks.exe`) with Outlook draft and per-user Microsoft Graph OAuth PKCE invoice emailing, Local Active Directory sync, and automatic tray launcher startup.
-- `crates/fossbooks-launcher`: Single-instance Windows tray companion and updater (`fossbooks-launcher.exe`) checking `https://github.com/sworrl/FOSSBooks/releases/latest/download/releases.json`, verifying SHA-256 hashes and pinned Authenticode signatures before updating.
-- `crates/fossbooks-brand-studio`: Standalone white-label branding SDK GUI and CLI packager (`fossbooks-brand-studio.exe`) with artwork color palette extraction, multi-resolution `.ico` generation, and rebranded ZIP/installer builders.
-- `crates/fossbooks-setup`: Self-contained Windows installer (`FOSSBooks-Setup-27.001.004-x64.exe`) bundling signed executables, `.fbw` file association, shortcuts, and opt-in Windows startup (`HKCU\...\Run`).
-- `crates/fossbooks-web`: WebAssembly frontend (`wasm32-unknown-unknown`) running `fossbooks-ui` in the browser.
+- `crates/fossbooks-desktop` (**FOSSBooks™ Desktop**): 64-bit desktop binary (`fossbooks.exe`) with Outlook draft and per-user Microsoft Graph OAuth PKCE invoice emailing, Local Active Directory sync, and automatic tray launcher startup.
+- `crates/fossbooks-launcher` (**Gantry™ Launcher**): Single-instance Windows tray companion and updater (`fossbooks-launcher.exe`) checking `https://github.com/sworrl/FOSSBooks/releases/latest/download/releases.json`, verifying SHA-256 hashes and pinned Authenticode signatures before updating.
+- `crates/fossbooks-brand-studio` (**Merkir™ Brand Studio**): Standalone white-label branding SDK GUI and CLI packager (`fossbooks-brand-studio.exe`) with artwork color palette extraction, multi-resolution `.ico` generation, and rebranded ZIP/installer builders.
+- `crates/fossbooks-setup` (**FOSSBooks™ Setup**): Self-contained Windows installer (`FOSSBooks-Setup-27.001.011-x64.exe`) bundling signed executables, `.fbw` file association, shortcuts, and opt-in Windows startup (`HKCU\...\Run`).
+- `crates/fossbooks-web` (**FOSSBooks™ Web**): WebAssembly frontend (`wasm32-unknown-unknown`) running `fossbooks-ui` in the browser.
 
 ## Download & Quick Start (Windows x64 & Debian / Ubuntu)
 
@@ -119,15 +119,15 @@ To install `fossbooks`, `fossbooks-db`, and `fossbooks-launcher` as `.deb` packa
 curl -fsSL https://raw.githubusercontent.com/sworrl/Gantry/main/scripts/install.sh | bash -s -- --repo sworrl/FOSSBooks --deb
 ```
 
-1. Download `FOSSBooks-Setup-27.001.004-x64.exe`, Debian `.deb` packages (`fossbooks`, `fossbooks-db`, `fossbooks-launcher`), or standalone binaries from [Releases](https://github.com/sworrl/FOSSBooks/releases/latest).
+1. Download `FOSSBooks-Setup-27.001.011-x64.exe`, Debian `.deb` packages (`fossbooks`, `fossbooks-db`, `fossbooks-launcher`), or standalone binaries from [Releases](https://github.com/sworrl/FOSSBooks/releases/latest).
 2. Run setup to install `fossbooks.exe`, `fossbooks-db.exe`, and `fossbooks-launcher.exe` into `%LOCALAPPDATA%\Programs\FOSSBooks`.
-3. Open **Onboarding & URD**, pick your industry edition, and click `Create Fresh Urðarbrunnr DB` (or import a QuickBooks `.IIF` / `QBXML` export).
+3. Open **Onboarding & URD**, pick your industry edition, and click `Create Fresh Urðarbrunnr DB` (or import a legacy `.IIF` / `QBXML` export).
 4. To explore sample data immediately without touching disk setup:
    ```powershell
    fossbooks.exe --standalone-demo
    ```
-5. `FOSSBooks Launcher` pulls update manifests from `https://github.com/sworrl/FOSSBooks/releases/latest/download/releases.json`.
-6. Optional parallel QB sync stays off by default; enable it only by passing `--piparr-url http://<host>:<port>` or setting `FOSSBOOKS_PIPARR_URL`.
+5. **Gantry™ Launcher** pulls signed update manifests from `https://github.com/sworrl/FOSSBooks/releases/latest/download/releases.json`.
+6. Optional parallel mirror sync stays off by default; enable it only by passing `--piparr-url http://<host>:<port>` or setting `FOSSBOOKS_PIPARR_URL`.
 
 ## Build from Source
 
@@ -156,6 +156,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\publish-release.ps1
 - [docs/cleanroom-spec/03-wholesale-manufacturing-spec.md](docs/cleanroom-spec/03-wholesale-manufacturing-spec.md)
 - [docs/cleanroom-spec/04-rust-storage-and-gui-tradeoffs.md](docs/cleanroom-spec/04-rust-storage-and-gui-tradeoffs.md)
 
-## License
+## License & Trademarks
 
-Licensed under `AGPL-3.0-or-later` (see [LICENSE](LICENSE) and `Cargo.toml`).
+Source code is licensed under `AGPL-3.0-or-later` (see [LICENSE](LICENSE) and `Cargo.toml`).
+
+FOSSBooks, Vogur, Urðarbrunnr, Fjölsviðr, Ristill, Merkir, and Gantry are trademarks of Falcon Technix (see [TRADEMARKS.md](TRADEMARKS.md)). Independent cleanroom software; not affiliated with or endorsed by Intuit Inc. or Microsoft Corp.

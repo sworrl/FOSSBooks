@@ -51,8 +51,8 @@ impl Default for UpdaterSettings {
 #[derive(Debug, Clone)]
 pub enum UpdaterEvent {
     CheckComplete {
-        settings: UpdaterSettings,
-        update_available: Option<ReleaseManifestInfo>,
+        settings: Box<UpdaterSettings>,
+        update_available: Option<Box<ReleaseManifestInfo>>,
         status: String,
     },
     InstallFailed(String),
@@ -83,16 +83,9 @@ pub trait UpdaterHandle: Send {
     }
 }
 
+#[derive(Default)]
 pub struct NoopUpdaterHandle {
     settings: UpdaterSettings,
-}
-
-impl Default for NoopUpdaterHandle {
-    fn default() -> Self {
-        Self {
-            settings: UpdaterSettings::default(),
-        }
-    }
 }
 
 impl UpdaterHandle for NoopUpdaterHandle {

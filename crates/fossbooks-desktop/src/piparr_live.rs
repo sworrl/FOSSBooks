@@ -743,7 +743,7 @@ impl LiveWorker {
                 origin: DataSourceOrigin::UrdMirror,
                 row_count: self.accounts_total,
                 freshness: "Live Urðarbrunnr Rollup".into(),
-                notes: "Aggregated GL balances synced from QuickBooks Company File".into(),
+                notes: "Aggregated GL balances synced from legacy company file".into(),
             },
             DataSourceEntry {
                 entity: "Customers & Balances".into(),
@@ -775,7 +775,7 @@ impl LiveWorker {
                 origin: DataSourceOrigin::UrdMirror,
                 row_count: self.order_total,
                 freshness: "Live Pipeline Ledger".into(),
-                notes: "Pepper + ACRE + QuickBooks matched orders & invoice refs".into(),
+                notes: "Synced order pipeline & matched invoice refs".into(),
             },
             DataSourceEntry {
                 entity: "Invoice Line Items (QBXML)".into(),
@@ -795,7 +795,7 @@ impl LiveWorker {
                 origin: DataSourceOrigin::QbLiveFile,
                 row_count: 1,
                 freshness: "Real-Time Host Probe".into(),
-                notes: "Live RDS winsta0/QBDBMgrN presence and Pepper connector telemetry".into(),
+                notes: "Live RDS winsta0/QBDBMgrN presence and external sync connector telemetry".into(),
             },
             DataSourceEntry {
                 entity: "Transaction Writes (Invoice/SO)".into(),
@@ -849,7 +849,7 @@ impl LiveWorker {
                             qb_username: user.clone(),
                             rep_initials: compute_initials(&prettify_username(&user)),
                             phone: String::new(),
-                            department: "QuickBooks Desktop".into(),
+                            department: "Legacy Accounting".into(),
                             title: "Active .QBW Session".into(),
                             workstation: ws,
                             sources: vec![IdentitySource::QuickBooks],
@@ -1114,7 +1114,7 @@ impl LiveWorker {
                                 .and_then(|x| x.as_str())
                                 .unwrap_or("connector");
                             sessions.push(SessionInfo {
-                                session_id: "connector-pepper".into(),
+                                session_id: "connector-sync".into(),
                                 username: acct.to_string(),
                                 workstation: ip.to_string(),
                                 transport: ClientTransportKind::PiparrLiveVpn,
@@ -1291,8 +1291,8 @@ impl LiveWorker {
                     }
                     for uc in urd_custs {
                         let k = uc.name.to_ascii_lowercase();
-                        if !idx_by_name.contains_key(&k) {
-                            idx_by_name.insert(k, all.len());
+                        if let std::collections::btree_map::Entry::Vacant(e) = idx_by_name.entry(k) {
+                            e.insert(all.len());
                             all.push(uc);
                         }
                     }
@@ -1395,7 +1395,7 @@ impl LiveWorker {
                             self.order_total = list.len() as u64;
                             list
                         } else if let Some(RpcResponse::Invoices(p)) = self
-                            .shared_urd_call(RpcRequest::ListInvoices(page.clone()))
+                            .shared_urd_call(RpcRequest::ListInvoices(page))
                             .await
                         {
                             self.order_total = p.total as u64;
@@ -1487,13 +1487,13 @@ impl LiveWorker {
                         due_date: inv.header.due_date,
                     })
                     .collect();
-                txns.sort_by(|a, b| b.txn_date.cmp(&a.txn_date));
+                txns.sort_by_key(|a| std::cmp::Reverse(a.txn_date));
                 vec![RpcResponse::CustomerTxns(txns)]
             }
             RpcRequest::FetchInvoiceDetail { .. } => Vec::new(),
             RpcRequest::ListSalesOrders(page) => {
                 if let Some(RpcResponse::SalesOrders(r)) = self
-                    .shared_urd_call(RpcRequest::ListSalesOrders(page.clone()))
+                    .shared_urd_call(RpcRequest::ListSalesOrders(page))
                     .await
                 {
                     return vec![RpcResponse::SalesOrders(r)];
@@ -1503,7 +1503,7 @@ impl LiveWorker {
                     .unwrap_or(false);
                 if exists {
                     if let Ok(s) = self.ensure_urd_store() {
-                        if let Ok(res) = s.list_sales_orders(page.clone()) {
+                        if let Ok(res) = s.list_sales_orders(page) {
                             return vec![RpcResponse::SalesOrders(res)];
                         }
                     }
@@ -1515,7 +1515,7 @@ impl LiveWorker {
             }
             RpcRequest::ListPurchaseOrders(page) => {
                 if let Some(RpcResponse::PurchaseOrders(r)) = self
-                    .shared_urd_call(RpcRequest::ListPurchaseOrders(page.clone()))
+                    .shared_urd_call(RpcRequest::ListPurchaseOrders(page))
                     .await
                 {
                     return vec![RpcResponse::PurchaseOrders(r)];
@@ -1525,7 +1525,7 @@ impl LiveWorker {
                     .unwrap_or(false);
                 if exists {
                     if let Ok(s) = self.ensure_urd_store() {
-                        if let Ok(res) = s.list_purchase_orders(page.clone()) {
+                        if let Ok(res) = s.list_purchase_orders(page) {
                             return vec![RpcResponse::PurchaseOrders(res)];
                         }
                     }
@@ -1537,7 +1537,7 @@ impl LiveWorker {
             }
             RpcRequest::ListBills(page) => {
                 if let Some(RpcResponse::Bills(r)) = self
-                    .shared_urd_call(RpcRequest::ListBills(page.clone()))
+                    .shared_urd_call(RpcRequest::ListBills(page))
                     .await
                 {
                     return vec![RpcResponse::Bills(r)];
@@ -1870,7 +1870,7 @@ impl LiveWorker {
                     OnboardingRequest::ScanLocalQuickBooks => {
                         let rep = scan_quickbooks_environment();
                         let summary = format!(
-                            "QuickBooks Desktop installed: {} | .QBW found: {} | .IIF/.XML exports found: {}{}{}",
+                            "Legacy accounting desktop installed: {} | .QBW found: {} | .IIF/.XML exports found: {}{}{}",
                             if rep.qb_installed { "Yes" } else { "No" },
                             rep.qbw_files.len(),
                             rep.iif_or_xml_files.len(),
@@ -1941,7 +1941,7 @@ impl LiveWorker {
             }
             RpcRequest::ListAuditEntries(page) => {
                 if let Some(resp) = self
-                    .shared_urd_call(RpcRequest::ListAuditEntries(page.clone()))
+                    .shared_urd_call(RpcRequest::ListAuditEntries(page))
                     .await
                 {
                     return vec![resp];
@@ -1951,7 +1951,7 @@ impl LiveWorker {
                     .unwrap_or(false)
                 {
                     if let Ok(s) = self.ensure_urd_store() {
-                        if let Ok(ap) = s.list_audit_entries(page.clone()) {
+                        if let Ok(ap) = s.list_audit_entries(page) {
                             let items = ap
                                 .items
                                 .into_iter()
@@ -2835,6 +2835,7 @@ fn hydrate_invoice_customer_fields(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_invoice_detail_async(
     host_port: &str,
     tok: Option<&str>,

@@ -13,10 +13,10 @@ pub enum CompanyFileKind {
 impl CompanyFileKind {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::UrdFbw => "Urðarbrunnr (.fbw)",
-            Self::QuickBooksQbw => "QuickBooks (.qbw)",
-            Self::LanServer => "LAN / RDS Server",
-            Self::StandaloneDemo => "Sample Demo",
+            Self::UrdFbw => "Ur\u{00f0}arbrunnr (.fbw)",
+            Self::QuickBooksQbw => "Legacy Accounting (.qbw)",
+            Self::LanServer => "Ur\u{00f0}arbrunnr Server (LAN/RDS)",
+            Self::StandaloneDemo => "Sample Company (Demo)",
         }
     }
 

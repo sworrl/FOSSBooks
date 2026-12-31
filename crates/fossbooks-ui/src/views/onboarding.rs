@@ -50,12 +50,12 @@ pub fn render_onboarding(
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.heading(
-                        RichText::new("Company Onboarding & QuickBooks Incumbent Migration")
+                        RichText::new("Company Onboarding & Legacy Accounting Migration")
                             .color(pal.domain_title),
                     );
                     ui.label(
                         RichText::new(
-                            "Standalone sites with no Piparr server can create a brand-new encrypted Urðarbrunnr v2 database or import QuickBooks .IIF / QBXML exports directly.",
+                            "Create a brand-new encrypted Urðarbrunnr™ v2 database or import legacy .IIF / QBXML / .QBW company files directly.",
                         )
                         .small()
                         .color(pal.text_muted),
@@ -65,7 +65,7 @@ pub fn render_onboarding(
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Scan This PC for QuickBooks (.QBW / .IIF)")
+                                RichText::new("Scan This PC for Legacy Files (.QBW / .IIF)")
                                     .color(pal.on_accent),
                             )
                             .fill(pal.blue_accent),
@@ -123,13 +123,13 @@ pub fn render_onboarding(
             .inner_margin(egui::Margin::same(10))
             .show(&mut cols[0], |ui| {
                 ui.strong(
-                    RichText::new("1. Migrate Existing QuickBooks Data")
+                    RichText::new("1. Migrate Legacy Accounting Data")
                         .color(pal.domain_title),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Point to a QuickBooks .IIF list export, QBXML .xml file, or .QBW company folder (auto-ingests companion .IIF/.XML files) and seal into an encrypted .fbw store.",
+                        "Point to a legacy .IIF list export, QBXML .xml file, or .QBW company folder (auto-ingests companion .IIF/.XML files) and seal into an encrypted .fbw vault.",
                     )
                     .small()
                     .color(pal.text_muted),
@@ -184,7 +184,7 @@ pub fn render_onboarding(
                 ui.label("Company Name:");
                 ui.text_edit_singleline(&mut state.company_name);
                 ui.add_space(4.0);
-                ui.label("QuickBooks / Industry Edition:");
+                ui.label("Industry Edition:");
                 egui::ComboBox::from_id_salt("onboarding_edition_combo")
                     .selected_text(state.selected_edition.label())
                     .width(ui.available_width().max(180.0))
@@ -256,7 +256,7 @@ pub fn render_onboarding(
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Connect up to 15+ concurrent workstations via FOSSBooks DB Server (TCP :24840 / RDS Pipe) or run alongside QuickBooks during migration using URD-First + QB Outbox mode.",
+                        "Connect up to 15+ concurrent workstations via Urðarbrunnr™ Server (TCP :24840 / RDS Pipe) or run alongside legacy files during migration using URD-First + Outbox mode.",
                     )
                     .small()
                     .color(pal.text_muted),
@@ -266,12 +266,12 @@ pub fn render_onboarding(
                 ui.monospace(snap.transport.label());
                 ui.label("Live Write Mode:");
                 ui.monospace(snap.write_mode.label());
-                ui.label("Piparr / Server Endpoint:");
+                ui.label("Mirror / Server Endpoint:");
                 ui.text_edit_singleline(&mut state.server_url);
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "Tip: Use 'DB Server & Audit -> URD Exclusive' for standalone URD beta testing, or 'URD -> QB Outbox' to queue entries back to QuickBooks.",
+                        "Tip: Use 'DB Server & Audit -> URD Exclusive' for standalone Urðarbrunnr™ testing, or 'URD -> QB Outbox' to queue entries for legacy write-back.",
                     )
                     .small()
                     .color(pal.text_muted),
@@ -293,7 +293,7 @@ pub fn render_onboarding(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "1) Pick your industry edition above and click Create Fresh Urðarbrunnr DB (or import a QuickBooks .IIF / QBXML export on the left).",
+                    "1) Pick your industry edition above and click Create Fresh Urðarbrunnr DB (or import a legacy .IIF / QBXML export on the left).",
                 )
                 .small()
                 .color(pal.text),
@@ -314,7 +314,7 @@ pub fn render_onboarding(
             );
             ui.label(
                 RichText::new(
-                    "4) Open FOSSBooks Launcher in your Windows tray to track release updates from GitHub (sworrl/FOSSBooks).",
+                    "4) Open Gantry™ Launcher in your Windows tray to track signed releases from GitHub (sworrl/FOSSBooks).",
                 )
                 .small()
                 .color(pal.text_muted),

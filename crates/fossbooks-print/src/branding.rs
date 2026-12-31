@@ -206,7 +206,7 @@ pub fn extract_palette_from_logo(img: &LogoImage) -> SampledPalette {
     let mut neutral_count = 0u64;
 
     let step = ((img.rgba.len() / 4) / 8000).max(1);
-    for (idx, px) in img.rgba.chunks_exact(4).enumerate() {
+    for (idx, px) in img.rgba.as_chunks::<4>().0.iter().enumerate() {
         if idx % step != 0 || px[3] < 128 {
             continue;
         }
@@ -219,7 +219,7 @@ pub fn extract_palette_from_logo(img: &LogoImage) -> SampledPalette {
             continue;
         }
         if chroma < 24 {
-            if max_c >= 28 && max_c <= 215 {
+            if (28..=215).contains(&max_c) {
                 neutral_sum[0] += r as u64;
                 neutral_sum[1] += g as u64;
                 neutral_sum[2] += b as u64;
@@ -259,13 +259,13 @@ pub fn extract_palette_from_logo(img: &LogoImage) -> SampledPalette {
             (i, w, rgb)
         })
         .collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.1));
 
     let primary_rgb = if let Some((_, _, rgb)) = ranked.first() {
         *rgb
-    } else if neutral_count > 0 {
+    } else if let Some(r) = neutral_sum[0].checked_div(neutral_count) {
         [
-            (neutral_sum[0] / neutral_count) as u8,
+            r as u8,
             (neutral_sum[1] / neutral_count) as u8,
             (neutral_sum[2] / neutral_count) as u8,
         ]

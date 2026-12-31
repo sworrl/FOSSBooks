@@ -898,9 +898,9 @@ mod tests {
         fs::write(
             &iif,
             "!CUST\tNAME\tCOMPANYNAME\tPHONE1\tEMAIL\tTERMS\n\
-             CUST\tSteel Center\tSteel Center Vo-Tech\t412-469-3200\tbilling@steel.example\tNet 30\n\
+             CUST\tOakridge Technical\tOakridge Technical Institute\t555-0148\tbilling@oakridge.example\tNet 30\n\
              !VEND\tNAME\tPHONE1\n\
-             VEND\tDole Fresh\t800-555-0100\n\
+             VEND\tSuncrest Growers\t800-555-0100\n\
              !INVITEM\tNAME\tINVITEMTYPE\tDESC\tPRICE\tCOST\tQNTY\n\
              INVITEM\tBananas 40lb\tINVENTORY\tCase Cavendish\t22.50\t16.00\t12\n",
         )
@@ -918,7 +918,7 @@ mod tests {
             &xml,
             "<QBXML><QBXMLMsgsRs><InvoiceQueryRs><InvoiceRet>\
              <TxnID>TX-9</TxnID><RefNumber>INV-900</RefNumber><TxnDate>2026-12-01</TxnDate>\
-             <CustomerRef><ListID>c1</ListID><FullName>Steel Center</FullName></CustomerRef>\
+             <CustomerRef><ListID>c1</ListID><FullName>Oakridge Technical</FullName></CustomerRef>\
              <Subtotal>45.00</Subtotal><BalanceRemaining>45.00</BalanceRemaining>\
              <InvoiceLineRet><ItemRef><ListID>i1</ListID><FullName>Bananas 40lb</FullName></ItemRef><Quantity>2</Quantity><Rate>22.50</Rate><Amount>45.00</Amount></InvoiceLineRet>\
              </InvoiceRet></InvoiceQueryRs></QBXMLMsgsRs></QBXML>",

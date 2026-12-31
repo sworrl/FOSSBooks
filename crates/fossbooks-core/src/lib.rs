@@ -1,6 +1,7 @@
-pub const FOSSBOOKS_VERSION: &str = "27.001.010";
-pub const FOSSBOOKS_BRAND: &str = "FOSSBooks 27";
+pub const FOSSBOOKS_VERSION: &str = "27.001.011";
+pub const FOSSBOOKS_BRAND: &str = brand::SUITE_NAME;
 
+pub mod brand;
 pub mod collab;
 pub mod directory;
 pub mod entities;
@@ -13,6 +14,8 @@ pub mod starter;
 pub mod startup;
 pub mod uom;
 pub mod writeback;
+
+pub use brand::*;
 
 pub use collab::*;
 pub use directory::*;

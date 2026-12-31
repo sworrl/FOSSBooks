@@ -106,7 +106,7 @@ impl UpdaterHandle for NativeUpdater {
         let mut out = Vec::new();
         while let Ok(ev) = self.rx.try_recv() {
             if let UpdaterEvent::CheckComplete { settings, .. } = &ev {
-                self.settings = settings.clone();
+                self.settings = (**settings).clone();
             }
             out.push(ev);
         }
@@ -486,11 +486,12 @@ pub fn check_feed(cfg: &UpdaterSettings) -> Result<(Option<ReleaseManifestInfo>,
         "\\"
     };
     for a in &mut manifest.assets {
-        if !a.url.contains("://") && !a.url.starts_with("\\\\") && !Path::new(&a.url).is_absolute()
+        if !a.url.contains("://")
+            && !a.url.starts_with("\\\\")
+            && !Path::new(&a.url).is_absolute()
+            && !base_dir.is_empty()
         {
-            if !base_dir.is_empty() {
-                a.url = format!("{base_dir}{sep}{}", a.url);
-            }
+            a.url = format!("{base_dir}{sep}{}", a.url);
         }
     }
 
@@ -532,12 +533,12 @@ fn perform_check(mut cfg: UpdaterSettings) -> UpdaterEvent {
     let _ = save_settings(&cfg);
     match check_feed(&cfg) {
         Ok((rel, msg)) => UpdaterEvent::CheckComplete {
-            settings: cfg,
-            update_available: rel,
+            settings: Box::new(cfg),
+            update_available: rel.map(Box::new),
             status: msg,
         },
         Err(e) => UpdaterEvent::CheckComplete {
-            settings: cfg,
+            settings: Box::new(cfg),
             update_available: None,
             status: format!("Update check notice: {e}"),
         },
@@ -909,9 +910,11 @@ mod tests {
         let feed_path = dir.join("releases.json");
         fs::write(&feed_path, serde_json::to_string(&manifest).unwrap()).unwrap();
 
-        let mut cfg = UpdaterSettings::default();
-        cfg.current_version = "27.001.002".into();
-        cfg.feed_url = feed_path.to_string_lossy().into_owned();
+        let cfg = UpdaterSettings {
+            current_version: "27.001.002".into(),
+            feed_url: feed_path.to_string_lossy().into_owned(),
+            ..UpdaterSettings::default()
+        };
 
         let (found, _) = check_feed(&cfg).unwrap();
         assert_eq!(found.unwrap().version, "27.9.9");

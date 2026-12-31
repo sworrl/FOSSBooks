@@ -146,7 +146,7 @@ impl SessionRegistry {
         let now = Utc::now();
         self.prune(now);
         let mut out: Vec<_> = self.sessions.values().cloned().collect();
-        out.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+        out.sort_by_key(|a| std::cmp::Reverse(a.last_seen));
         out
     }
 
@@ -154,7 +154,7 @@ impl SessionRegistry {
         let now = Utc::now();
         self.prune(now);
         let mut out: Vec<_> = self.locks.values().cloned().collect();
-        out.sort_by(|a, b| b.acquired_at.cmp(&a.acquired_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.acquired_at));
         out
     }
 
@@ -292,7 +292,7 @@ pub async fn dispatch_rpc(state: Arc<ServerState>, env: RpcEnvelope) -> RpcRespo
         let Some(ref sess) = authed_sess else {
             return RpcResponse::Error {
                 code: 401,
-                message: "Authentication required. Sign in with your QuickBooks or Windows domain credentials.".into(),
+                message: "Authentication required. Sign in with your company account or Windows domain credentials.".into(),
             };
         };
         if is_admin_only_request(&env.payload) && !is_admin_role(&sess.role) {
@@ -879,11 +879,11 @@ async fn http_web_placeholder() -> Html<&'static str> {
     Html(
         r#"<!doctype html>
 <html>
-<head><meta charset="utf-8"><title>FOSSBooks Web UI</title></head>
+<head><meta charset="utf-8"><title>FOSSBooks&#8482; Web</title></head>
 <body style="font-family:Segoe UI,Arial,sans-serif;background:#ECE9D8;color:#111;padding:24px;">
-  <h2>FOSSBooks Server Running</h2>
-  <p>JSON-RPC endpoint active at <code>POST /api/rpc</code>.</p>
-  <p>Build <code>crates/fossbooks-web</code> with trunk/wasm-bindgen into <code>web-dist/</code> to serve the 1:1 egui WebAssembly UI directly from this port.</p>
+  <h2>Ur&#240;arbrunnr&#8482; Server Running</h2>
+  <p>Fj&#246;lsvi&#240;r&#8482; JSON-RPC endpoint active at <code>POST /api/rpc</code>.</p>
+  <p>Build <code>crates/fossbooks-web</code> with trunk/wasm-bindgen into <code>web-dist/</code> to serve FOSSBooks&#8482; Web directly from this port.</p>
 </body>
 </html>"#,
     )
@@ -1205,10 +1205,10 @@ mod tests {
         let seed = demo_dataset();
         store.seed_if_empty(&seed, "init").unwrap();
         store
-            .upsert_company_user("Admin", "QuickBooks Administrator", Some("Adm#1"), true, "init")
+            .upsert_company_user("Admin", "Company Administrator", Some("Adm#1"), true, "init")
             .unwrap();
         store
-            .upsert_company_user("clerk", "QuickBooks User", Some("Clk#1"), true, "init")
+            .upsert_company_user("clerk", "Company User", Some("Clk#1"), true, "init")
             .unwrap();
 
         let state = Arc::new(

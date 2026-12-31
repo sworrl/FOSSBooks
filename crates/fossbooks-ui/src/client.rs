@@ -1087,7 +1087,7 @@ impl BackendBridge for LocalDemoBridge {
             }),
             RpcRequest::ListCompanyUsers => RpcResponse::CompanyUsers(vec![CompanyUserAccount {
                 username: "Admin".into(),
-                role: "QuickBooks Administrator".into(),
+                role: "Company Administrator".into(),
                 is_active: true,
                 has_password: false,
                 auth_origin: "Demo".into(),

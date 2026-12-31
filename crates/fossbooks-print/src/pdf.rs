@@ -97,7 +97,7 @@ fn rgb_norm(rgb: [u8; 3]) -> (f32, f32, f32) {
 fn rgba_to_white_rgb24(rgba: &[u8]) -> Vec<u8> {
     let px_count = rgba.len() / 4;
     let mut out = Vec::with_capacity(px_count * 3);
-    for chunk in rgba.chunks_exact(4) {
+    for chunk in rgba.as_chunks::<4>().0 {
         let a = chunk[3] as u16;
         let inv = 255 - a;
         let r = ((chunk[0] as u16 * a + 255 * inv) / 255) as u8;
@@ -112,12 +112,15 @@ fn rgba_to_white_rgb24(rgba: &[u8]) -> Vec<u8> {
 
 /// Renders a multi-page `PrintDoc` into pure-Rust vector PDF 1.4 bytes (including embedded Image XObjects).
 pub fn render_pdf(doc: &PrintDoc) -> Vec<u8> {
-    let mut objs: Vec<Vec<u8>> = Vec::new();
     // 1: Catalog, 2: Pages, 3: Font Helvetica (WinAnsi), 4: Font Helvetica-Bold (WinAnsi)
-    objs.push(Vec::new());
-    objs.push(Vec::new());
-    objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec());
-    objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>".to_vec());
+    let mut objs: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        Vec::new(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    ];
 
     // Pre-emit unique Image XObjects across all pages
     let mut xobj_by_key: HashMap<u64, (String, usize)> = HashMap::new();

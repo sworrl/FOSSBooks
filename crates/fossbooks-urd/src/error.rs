@@ -5,17 +5,17 @@ pub enum UrdError {
     #[error("core error: {0}")]
     Core(#[from] fossbooks_core::CoreError),
     #[error("redb database error: {0}")]
-    Redb(#[from] redb::Error),
+    Redb(Box<redb::Error>),
     #[error("redb open error: {0}")]
-    RedbDatabase(#[from] redb::DatabaseError),
+    RedbDatabase(Box<redb::DatabaseError>),
     #[error("redb storage error: {0}")]
-    RedbStorage(#[from] redb::StorageError),
+    RedbStorage(Box<redb::StorageError>),
     #[error("redb transaction error: {0}")]
-    RedbTxn(#[from] redb::TransactionError),
+    RedbTxn(Box<redb::TransactionError>),
     #[error("redb table error: {0}")]
-    RedbTable(#[from] redb::TableError),
+    RedbTable(Box<redb::TableError>),
     #[error("redb commit error: {0}")]
-    RedbCommit(#[from] redb::CommitError),
+    RedbCommit(Box<redb::CommitError>),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
@@ -32,4 +32,40 @@ pub enum UrdError {
     NotFound(String),
     #[error("authentication failed: {0}")]
     Auth(String),
+}
+
+impl From<redb::Error> for UrdError {
+    fn from(e: redb::Error) -> Self {
+        Self::Redb(Box::new(e))
+    }
+}
+
+impl From<redb::DatabaseError> for UrdError {
+    fn from(e: redb::DatabaseError) -> Self {
+        Self::RedbDatabase(Box::new(e))
+    }
+}
+
+impl From<redb::StorageError> for UrdError {
+    fn from(e: redb::StorageError) -> Self {
+        Self::RedbStorage(Box::new(e))
+    }
+}
+
+impl From<redb::TransactionError> for UrdError {
+    fn from(e: redb::TransactionError) -> Self {
+        Self::RedbTxn(Box::new(e))
+    }
+}
+
+impl From<redb::TableError> for UrdError {
+    fn from(e: redb::TableError) -> Self {
+        Self::RedbTable(Box::new(e))
+    }
+}
+
+impl From<redb::CommitError> for UrdError {
+    fn from(e: redb::CommitError) -> Self {
+        Self::RedbCommit(Box::new(e))
+    }
 }

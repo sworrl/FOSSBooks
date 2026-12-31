@@ -103,31 +103,33 @@ pub fn render_sales_orders(
                         .response
                         .interact(Sense::click());
                     if resp.clicked() {
-                        let mut inv = InvoiceFormState::default();
-                        inv.customer_id = so.header.entity_id.clone();
-                        inv.customer_name = so.header.entity_name.clone();
-                        inv.bill_to = so.bill_address.to_multiline();
-                        inv.ship_to = so.ship_address.to_multiline();
-                        inv.po_number = so.header.po_number.clone();
-                        inv.terms_name = so.header.terms_name.clone();
-                        inv.sales_rep = so.header.sales_rep.clone();
-                        inv.memo = format!("From {}", so.header.ref_number);
-                        inv.source_sales_order_id = Some(so.header.txn_id.clone());
-                        inv.lines = so
-                            .lines
-                            .iter()
-                            .map(|l| DraftLine {
-                                item_id: l.item_id.clone(),
-                                item_name: l.item_name.clone(),
-                                description: l.description.clone(),
-                                qty: format!("{}", ((l.qty_millis - l.invoiced_qty_millis).max(0) as f64) / 1000.0),
-                                uom: l.uom.clone(),
-                                rate: l.rate.to_plain_string(),
-                                lot_number: l.lot_number.clone(),
-                                site_name: l.site_name.clone(),
-                                taxable: l.taxable,
-                            })
-                            .collect();
+                        let inv = InvoiceFormState {
+                            customer_id: so.header.entity_id.clone(),
+                            customer_name: so.header.entity_name.clone(),
+                            bill_to: so.bill_address.to_multiline(),
+                            ship_to: so.ship_address.to_multiline(),
+                            po_number: so.header.po_number.clone(),
+                            terms_name: so.header.terms_name.clone(),
+                            sales_rep: so.header.sales_rep.clone(),
+                            memo: format!("From {}", so.header.ref_number),
+                            source_sales_order_id: Some(so.header.txn_id.clone()),
+                            lines: so
+                                .lines
+                                .iter()
+                                .map(|l| DraftLine {
+                                    item_id: l.item_id.clone(),
+                                    item_name: l.item_name.clone(),
+                                    description: l.description.clone(),
+                                    qty: format!("{}", ((l.qty_millis - l.invoiced_qty_millis).max(0) as f64) / 1000.0),
+                                    uom: l.uom.clone(),
+                                    rate: l.rate.to_plain_string(),
+                                    lot_number: l.lot_number.clone(),
+                                    site_name: l.site_name.clone(),
+                                    taxable: l.taxable,
+                                })
+                                .collect(),
+                            ..InvoiceFormState::default()
+                        };
                         act = SalesOrderAction::ConvertToInvoice(inv);
                     }
                     if ui.button("Print SO...").clicked() {

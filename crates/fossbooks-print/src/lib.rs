@@ -53,24 +53,24 @@ mod tests {
                 due_date: None,
                 ship_date: None,
                 entity_id: "cust-1".into(),
-                entity_name: "Steel Center Vo-Tech".into(),
+                entity_name: "Cedar Creek Vocational".into(),
                 account_id: "acct-ar".into(),
                 class_name: "Wholesale".into(),
                 po_number: "PO-889".into(),
                 terms_name: "30 DAYS".into(),
                 sales_rep: "AM".into(),
                 ship_via: "Company Fleet".into(),
-                fob: "Pittsburgh".into(),
+                fob: "Origin".into(),
                 memo: String::new(),
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
                 is_closed: false,
             },
             bill_address: Address {
-                addr1: "565 Lewis Run Road".into(),
-                city: "Jefferson Hills".into(),
-                state: "PA".into(),
-                postal_code: "15025".into(),
+                addr1: "565 Commerce Parkway".into(),
+                city: "Springfield".into(),
+                state: "OH".into(),
+                postal_code: "45502".into(),
                 ..Default::default()
             },
             ship_address: Address::default(),
@@ -86,12 +86,12 @@ mod tests {
             source_sales_order_id: None,
         };
 
-        let doc = build_invoice_doc("Northwind Wholesale Supply", &inv);
+        let doc = build_invoice_doc("Kestrel Ridge Supply", &inv);
         assert!(doc.pages.len() >= 2, "43 lines must span at least 2 pages");
         let pdf_bytes = render_pdf(&doc);
         let text = String::from_utf8_lossy(&pdf_bytes);
         assert!(text.starts_with("%PDF-1.4"));
-        assert!(text.contains("Steel Center Vo-Tech"));
+        assert!(text.contains("Cedar Creek Vocational"));
         assert!(text.contains("Page 2 of"));
         assert!(text.trim_end().ends_with("%%EOF"));
     }
@@ -165,28 +165,28 @@ mod tests {
     fn branded_letterhead_layouts_and_logo_xobject_render_cleanly() {
         use fossbooks_core::starter::demo_dataset;
         let ds = demo_dataset();
-        let mut b = FormBranding::default_for_company("Acme Produce Wholesale");
+        let mut b = FormBranding::default_for_company("Kestrel Ridge Supply");
         b.tagline = "Cold Chain Wholesale Since 1995".into();
         b.address_line1 = "100 Market Dock".into();
-        b.city_state_zip = "Pittsburgh, PA 15222".into();
-        b.phone = "(412) 555-0140".into();
-        b.website = "acme-produce.example".into();
+        b.city_state_zip = "Springfield, OH 45502".into();
+        b.phone = "(555) 014-0140".into();
+        b.website = "kestrel-ridge.example".into();
         b.show_lot_column = true;
         b.show_remit_stub = true;
         b.show_signature_line = true;
         b.remit_to_lines = vec![
-            "Acme Produce Wholesale".into(),
-            "PO Box 9001, Pittsburgh, PA 15222".into(),
+            "Kestrel Ridge Supply".into(),
+            "PO Box 9001, Springfield, OH 45502".into(),
         ];
         b.payment_instructions = "ACH routing available upon request".into();
         b.watermark_text = "SAMPLE".into();
         // 4x4 RGBA test logo
-        let rgba = vec![20u8, 120u8, 60u8, 255u8].repeat(16);
+        let rgba = [20u8, 120u8, 60u8, 255u8].repeat(16);
         b.logo_image = Some(LogoImage::from_rgba(4, 4, rgba).unwrap());
 
         let json = serde_json::to_string(&b).unwrap();
         let rt: FormBranding = serde_json::from_str(&json).unwrap();
-        assert_eq!(rt.company_name, "Acme Produce Wholesale");
+        assert_eq!(rt.company_name, "Kestrel Ridge Supply");
         assert!(rt.show_remit_stub);
 
         for &layout in LetterheadLayout::all() {
@@ -197,7 +197,7 @@ mod tests {
             assert!(s.starts_with("%PDF-1.4"));
             assert!(s.contains("/Subtype /Image"), "layout {:?} missing image XObject", layout);
             assert!(s.contains("100 Market Dock"), "layout {:?} missing address", layout);
-            assert!(s.contains("555-0140"), "layout {:?} missing phone", layout);
+            assert!(s.contains("014-0140"), "layout {:?} missing phone", layout);
             assert!(s.contains("PO Box 9001"), "layout {:?} missing remit stub", layout);
         }
 

@@ -110,7 +110,7 @@ fn dpapi_protect(plain: &str) -> Result<String, String> {
         return Ok(String::new());
     }
     let bytes = plain.as_bytes();
-    let mut in_blob = CRYPT_INTEGER_BLOB {
+    let in_blob = CRYPT_INTEGER_BLOB {
         cbData: bytes.len() as u32,
         pbData: bytes.as_ptr() as *mut u8,
     };
@@ -120,7 +120,7 @@ fn dpapi_protect(plain: &str) -> Result<String, String> {
     };
     let ok = unsafe {
         CryptProtectData(
-            &mut in_blob,
+            &in_blob,
             std::ptr::null(),
             std::ptr::null(),
             std::ptr::null_mut(),
@@ -156,7 +156,7 @@ fn dpapi_unprotect(b64: &str) -> Result<String, String> {
     };
 
     let raw = base64_std_decode(b64)?;
-    let mut in_blob = CRYPT_INTEGER_BLOB {
+    let in_blob = CRYPT_INTEGER_BLOB {
         cbData: raw.len() as u32,
         pbData: raw.as_ptr() as *mut u8,
     };
@@ -166,7 +166,7 @@ fn dpapi_unprotect(b64: &str) -> Result<String, String> {
     };
     let ok = unsafe {
         CryptUnprotectData(
-            &mut in_blob,
+            &in_blob,
             std::ptr::null_mut(),
             std::ptr::null(),
             std::ptr::null_mut(),
@@ -204,7 +204,7 @@ fn base64_std_decode(input: &str) -> Result<Vec<u8>, String> {
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    if clean.len() % 4 != 0 {
+    if !clean.len().is_multiple_of(4) {
         return Err("Invalid base64 length".into());
     }
     let val = |b: u8| -> Result<u8, String> {
@@ -218,7 +218,7 @@ fn base64_std_decode(input: &str) -> Result<Vec<u8>, String> {
         }
     };
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for chunk in clean.chunks_exact(4) {
+    for chunk in clean.as_chunks::<4>().0 {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));

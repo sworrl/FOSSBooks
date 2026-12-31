@@ -36,18 +36,13 @@ pub const QB_TEXT: Color32 = Color32::from_rgb(30, 36, 44);
 pub const QB_TEXT_LABEL: Color32 = Color32::from_rgb(44, 48, 54);
 pub const QB_TEXT_MUTED: Color32 = Color32::from_rgb(95, 108, 123);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeMode {
     Light,
     Dark,
     System,
+    #[default]
     AutoDayNight,
-}
-
-impl Default for ThemeMode {
-    fn default() -> Self {
-        Self::AutoDayNight
-    }
 }
 
 impl ThemeMode {
@@ -171,7 +166,7 @@ pub fn save_theme_mode(mode: ThemeMode) {
 #[cfg(target_arch = "wasm32")]
 pub fn save_theme_mode(_mode: ThemeMode) {}
 
-/// Complete theme-aware QuickBooks Enterprise 27 palette.
+/// Complete theme-aware FOSSBooks 27 palette.
 #[derive(Debug, Clone, Copy)]
 pub struct QbPalette {
     pub is_dark: bool,

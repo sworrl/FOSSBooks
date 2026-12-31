@@ -147,11 +147,11 @@ fn dpapi_call(input: &[u8], protect: bool) -> Result<Vec<u8>, UrdError> {
         CryptProtectData, CryptUnprotectData,
     };
 
-    let mut in_blob = CRYPT_INTEGER_BLOB {
+    let in_blob = CRYPT_INTEGER_BLOB {
         cbData: input.len() as u32,
         pbData: input.as_ptr() as *mut u8,
     };
-    let mut ent_blob = CRYPT_INTEGER_BLOB {
+    let ent_blob = CRYPT_INTEGER_BLOB {
         cbData: DPAPI_ENTROPY.len() as u32,
         pbData: DPAPI_ENTROPY.as_ptr() as *mut u8,
     };
@@ -163,9 +163,9 @@ fn dpapi_call(input: &[u8], protect: bool) -> Result<Vec<u8>, UrdError> {
     let ok = unsafe {
         if protect {
             CryptProtectData(
-                &mut in_blob,
+                &in_blob,
                 std::ptr::null(),
-                &mut ent_blob,
+                &ent_blob,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 flags,
@@ -173,9 +173,9 @@ fn dpapi_call(input: &[u8], protect: bool) -> Result<Vec<u8>, UrdError> {
             )
         } else {
             CryptUnprotectData(
-                &mut in_blob,
+                &in_blob,
                 std::ptr::null_mut(),
-                &mut ent_blob,
+                &ent_blob,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 flags,

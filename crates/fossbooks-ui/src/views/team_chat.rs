@@ -104,7 +104,7 @@ pub fn render_team_chat(
 
                     ui.add_space(10.0);
                     ui.strong(
-                        RichText::new("ACTIVE QUICKBOOKS USERS")
+                        RichText::new("ACTIVE COMPANY USERS")
                             .small()
                             .color(pal.domain_title),
                     );
@@ -294,12 +294,12 @@ pub fn render_team_chat(
                                                                 _ => {}
                                                             }
                                                         }
-                                                        if att.status != HandoffStatus::Completed {
-                                                            if ui.small_button("Mark Done").clicked() {
-                                                                bridge.send(RpcRequest::CompleteHandoff {
-                                                                    message_id: msg.id.clone(),
-                                                                });
-                                                            }
+                                                        if att.status != HandoffStatus::Completed
+                                                            && ui.small_button("Mark Done").clicked()
+                                                        {
+                                                            bridge.send(RpcRequest::CompleteHandoff {
+                                                                message_id: msg.id.clone(),
+                                                            });
                                                         }
                                                     });
                                                 });

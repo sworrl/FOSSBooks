@@ -694,7 +694,7 @@ fn build_sales_by_customer(kind: ReportKind, subtitle: String, input: &ReportInp
         e.1 = e.1.saturating_add(sales_cents);
     }
     let mut entries: Vec<(String, usize, i64)> = map.into_iter().map(|(k, (n, s))| (k, n, s)).collect();
-    entries.sort_by(|a, b| b.2.cmp(&a.2));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.2));
     let mut rows = Vec::new();
     let mut grand_n = 0usize;
     let mut grand_s = 0i64;
@@ -731,7 +731,7 @@ fn build_customer_balance(kind: ReportKind, subtitle: String, input: &ReportInpu
         .iter()
         .filter(|c| c.balance.cents() != 0)
         .collect();
-    custs.sort_by(|a, b| b.balance.cents().cmp(&a.balance.cents()));
+    custs.sort_by_key(|a| std::cmp::Reverse(a.balance.cents()));
     let mut sum = 0i64;
     let mut rows = Vec::new();
     for c in &custs {

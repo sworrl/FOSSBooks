@@ -6,24 +6,13 @@ use egui_extras::{Column, TableBuilder};
 use fossbooks_core::{DirectoryConfig, DirectoryUser, EntraAuthMode, IdentitySource};
 use fossbooks_proto::RpcRequest;
 
+#[derive(Default)]
 pub struct EmployeeCenterState {
     pub search: String,
     pub selected_id: Option<String>,
     pub show_sync_config: bool,
     pub cfg_draft: DirectoryConfig,
     pub cfg_loaded: bool,
-}
-
-impl Default for EmployeeCenterState {
-    fn default() -> Self {
-        Self {
-            search: String::new(),
-            selected_id: None,
-            show_sync_config: false,
-            cfg_draft: DirectoryConfig::default(),
-            cfg_loaded: false,
-        }
-    }
 }
 
 pub enum EmployeeAction {

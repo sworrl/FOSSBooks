@@ -753,7 +753,7 @@ fn push_remit_and_signature(
     }
 
     if branding.show_remit_stub && y + 86.0 <= 752.0 {
-        let stub_y = y.max(636.0).min(662.0);
+        let stub_y = y.clamp(636.0, 662.0);
         ops.push(DrawOp::Line {
             x1: 36.0,
             y1: stub_y,

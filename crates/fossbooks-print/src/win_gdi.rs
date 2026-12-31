@@ -190,9 +190,9 @@ pub fn print_doc_win32(doc: &PrintDoc, printer_name: &str, copies: u16) -> Resul
                     }
                     DrawOp::StrokeRect { x, y, w, h, rgb, width_pt } => {
                         let pw = (*width_pt * sx).round().max(1.0) as i32;
-                        let pen = unsafe { CreatePen(PS_SOLID as i32, pw, colorref(*rgb)) };
+                        let pen = unsafe { CreatePen(PS_SOLID, pw, colorref(*rgb)) };
                         let old_pen = unsafe { SelectObject(hdc, pen) };
-                        let null_brush = unsafe { GetStockObject(NULL_BRUSH as i32) };
+                        let null_brush = unsafe { GetStockObject(NULL_BRUSH) };
                         let old_brush = unsafe { SelectObject(hdc, null_brush) };
                         unsafe {
                             Rectangle(
@@ -209,7 +209,7 @@ pub fn print_doc_win32(doc: &PrintDoc, printer_name: &str, copies: u16) -> Resul
                     }
                     DrawOp::Line { x1, y1, x2, y2, rgb, width_pt } => {
                         let pw = (*width_pt * sx).round().max(1.0) as i32;
-                        let pen = unsafe { CreatePen(PS_SOLID as i32, pw, colorref(*rgb)) };
+                        let pen = unsafe { CreatePen(PS_SOLID, pw, colorref(*rgb)) };
                         let old_pen = unsafe { SelectObject(hdc, pen) };
                         unsafe {
                             MoveToEx(hdc, px_x(*x1), px_y(*y1), ptr::null_mut());
@@ -239,7 +239,7 @@ pub fn print_doc_win32(doc: &PrintDoc, printer_name: &str, copies: u16) -> Resul
                             TextAlign::Right => TA_RIGHT | TA_TOP,
                         };
                         unsafe {
-                            SetTextAlign(hdc, gdi_align as u32);
+                            SetTextAlign(hdc, gdi_align);
                             SetTextColor(hdc, colorref(*rgb));
                         }
                         let utf16: Vec<u16> = text.encode_utf16().collect();
@@ -270,7 +270,7 @@ pub fn print_doc_win32(doc: &PrintDoc, printer_name: &str, copies: u16) -> Resul
                             .saturating_mul(4);
                         if *width_px > 0 && *height_px > 0 && rgba.len() >= expected_bytes {
                             let mut bgra = Vec::with_capacity(expected_bytes);
-                            for px in rgba[..expected_bytes].chunks_exact(4) {
+                            for px in rgba[..expected_bytes].as_chunks::<4>().0 {
                                 let a = px[3] as u16;
                                 let inv = 255 - a;
                                 let r = ((px[0] as u16 * a + 255 * inv) / 255) as u8;
@@ -288,7 +288,7 @@ pub fn print_doc_win32(doc: &PrintDoc, printer_name: &str, copies: u16) -> Resul
                                     biHeight: -(*height_px as i32),
                                     biPlanes: 1,
                                     biBitCount: 32,
-                                    biCompression: BI_RGB as u32,
+                                    biCompression: BI_RGB,
                                     biSizeImage: 0,
                                     biXPelsPerMeter: 0,
                                     biYPelsPerMeter: 0,
@@ -303,7 +303,7 @@ pub fn print_doc_win32(doc: &PrintDoc, printer_name: &str, copies: u16) -> Resul
                                 }],
                             };
                             unsafe {
-                                SetStretchBltMode(hdc, HALFTONE as i32);
+                                SetStretchBltMode(hdc, HALFTONE);
                                 SetBrushOrgEx(hdc, 0, 0, ptr::null_mut());
                                 StretchDIBits(
                                     hdc,

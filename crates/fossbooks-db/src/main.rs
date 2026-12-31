@@ -364,7 +364,7 @@ async fn run_headless(
         tokio::spawn(async move {
             let mut tick_count: u64 = 0;
             loop {
-                let run_qbw_users = tick_count == 0 || tick_count % 24 == 0;
+                let run_qbw_users = tick_count == 0 || tick_count.is_multiple_of(24);
                 if let Err(e) = sync_live_mirror_once(
                     &sync_store,
                     piparr_url.as_deref(),

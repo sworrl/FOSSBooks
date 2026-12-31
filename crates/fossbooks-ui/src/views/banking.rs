@@ -110,7 +110,7 @@ impl BankingState {
 
 pub enum BankingAction {
     None,
-    PrintCheck(CheckTxn),
+    PrintCheck(Box<CheckTxn>),
 }
 
 pub fn render_banking(
@@ -374,7 +374,7 @@ fn render_write_checks(
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button("Print Check Preview...").clicked() {
-                            act = BankingAction::PrintCheck(build_chk(state));
+                            act = BankingAction::PrintCheck(Box::new(build_chk(state)));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui

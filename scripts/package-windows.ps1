@@ -1,6 +1,6 @@
 ﻿param(
     [string]$Thumbprint = "1DD591FE302792619448B852E6D30BB4CAB30833",
-    [string]$Version = "27.001.010",
+    [string]$Version = "27.001.011",
     [string]$Channel = "stable",
     [string]$BrandingDir = "",
     [string]$ClientTag = ""
@@ -143,10 +143,10 @@ $componentsMeta = @()
 $shaLines = @()
 
 $compInfo = @{
-    "fossbooks.exe" = @{ id = "fossbooks-desktop"; display = "FOSSBooks"; notes = "64-bit desktop accounting & wholesale ERP" }
-    "fossbooks-db.exe" = @{ id = "fossbooks-db"; display = "Urðarbrunnr DB"; notes = "Encrypted multi-user database server" }
-    "fossbooks-launcher.exe" = @{ id = "fossbooks-launcher"; display = "FOSSLauncher"; notes = "System tray suite updater & launcher" }
-    "fossbooks-brand-studio.exe" = @{ id = "fossbooks-brand-studio"; display = "Brand Studio"; notes = "White-label branding SDK, palette sampler & package builder" }
+    "fossbooks.exe" = @{ id = "fossbooks-desktop"; display = "FOSSBooks"; notes = "64-bit desktop accounting & wholesale suite (Vogur ledger + Ristill print)" }
+    "fossbooks-db.exe" = @{ id = "fossbooks-db"; display = "Ur$([char]0x00F0)arbrunnr Server"; notes = "Encrypted multi-user database server with Fjolsvidr RPC" }
+    "fossbooks-launcher.exe" = @{ id = "fossbooks-launcher"; display = "Gantry Launcher"; notes = "Signed system tray suite updater & launcher" }
+    "fossbooks-brand-studio.exe" = @{ id = "fossbooks-brand-studio"; display = "Merkir Brand Studio"; notes = "White-label branding SDK, palette sampler & package builder" }
 }
 
 foreach ($f in @($distSetup, $distApp, $distDb, $distLauncher, $distStudio)) {
@@ -190,7 +190,7 @@ $manifest = [ordered]@{
     tag = "v$Version"
     channel = $Channel
     published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-    notes = "FOSSBooks ${Version}: URD-first writes + QB outbox, frameless themed top bar, Vector PDF & Win32 GDI print engine, standalone QB onboarding, per-user OAuth PKCE, tray FOSSBooks Launcher."
+    notes = "FOSSBooks ${Version}: Vogur ledger core, Urdarbrunnr v2 encrypted server, Fjolsvidr signed RPC, Ristill PDF/GDI print engine, Merkir Brand Studio, and Gantry signed updater."
     assets = $assetsMeta
     components = $componentsMeta
 }

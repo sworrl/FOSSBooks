@@ -290,10 +290,10 @@ impl eframe::App for BrandStudioApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.strong(RichText::new("FOSSBOOKS BRAND STUDIO").size(15.0).color(TEXT_MAIN));
+                    ui.strong(RichText::new("MERKIR\u{2122} BRAND STUDIO").size(15.0).color(TEXT_MAIN));
                     ui.separator();
                     ui.label(
-                        RichText::new(format!("v{FOSSBOOKS_VERSION}  |  White-Label SDK & UI Theme Packager"))
+                        RichText::new(format!("v{FOSSBOOKS_VERSION}  |  Falcon Technix\u{2122} White-Label SDK & Packager"))
                             .small()
                             .color(TEXT_MUTED),
                     );
@@ -383,13 +383,13 @@ impl eframe::App for BrandStudioApp {
                                                 ui.add_space(4.0);
                                                 egui::Grid::new("bs_id_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                                                     ui.label("App Display Name:");
-                                                    ui.add(egui::TextEdit::singleline(&mut self.branding.app_display_name).hint_text("e.g. AcmeBooks 27").desired_width(fw));
+                                                    ui.add(egui::TextEdit::singleline(&mut self.branding.app_display_name).hint_text("e.g. KestrelBooks 27").desired_width(fw));
                                                     ui.end_row();
                                                     ui.label("App Subtitle:");
                                                     ui.add(egui::TextEdit::singleline(&mut self.branding.app_subtitle).hint_text("Optional launcher header subtitle").desired_width(fw));
                                                     ui.end_row();
                                                     ui.label("Brand Slug:");
-                                                    ui.add(egui::TextEdit::singleline(&mut self.branding.brand_slug).hint_text("e.g. acmebooks").desired_width(fw));
+                                                    ui.add(egui::TextEdit::singleline(&mut self.branding.brand_slug).hint_text("e.g. kestrelbooks").desired_width(fw));
                                                     ui.end_row();
                                                 });
                                                 ui.checkbox(&mut self.branding.apply_ui_theme, "Apply Brand Colors & Name to App Chrome");
@@ -700,7 +700,7 @@ fn render_live_app_mockup(
     p.text(
         Pos2::new(card_r.min.x + 12.0, card_r.min.y + 14.0),
         egui::Align2::LEFT_CENTER,
-        &format!("{}  |  WORKFLOW OVERVIEW", branding.company_name),
+        format!("{}  |  WORKFLOW OVERVIEW", branding.company_name),
         FontId::proportional(11.5),
         pal.domain_title,
     );
@@ -781,7 +781,7 @@ fn main() -> eframe::Result<()> {
             }
         },
         None => {
-            let mut b = FormBranding::default_for_company("Acme Wholesale Co");
+            let mut b = FormBranding::default_for_company(fossbooks_core::DEMO_COMPANY_NAME);
             b.app_display_name = "CustomBooks 27".into();
             b.brand_slug = "custombooks".into();
             b.apply_ui_theme = true;
@@ -817,7 +817,7 @@ fn main() -> eframe::Result<()> {
     }
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(format!("FOSSBooks Brand Studio {FOSSBOOKS_VERSION}"))
+        .with_title(format!("Merkir\u{2122} Brand Studio ({FOSSBOOKS_VERSION})"))
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([1024.0, 680.0]);
     if let Some(ico) = load_window_icon() {
@@ -825,7 +825,7 @@ fn main() -> eframe::Result<()> {
     }
 
     eframe::run_native(
-        "FOSSBooks Brand Studio",
+        "Merkir Brand Studio",
         eframe::NativeOptions {
             viewport,
             ..Default::default()

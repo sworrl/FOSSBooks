@@ -656,7 +656,7 @@ impl UrdStore {
         let rtx = self.begin_read()?;
         let entities = rtx.open_table(ENTITIES)?;
         let mut list: Vec<SalesOrder> = self.scan_prefix(&entities, "so:")?;
-        list.sort_by(|a, b| b.header.txn_date.cmp(&a.header.txn_date));
+        list.sort_by_key(|a| std::cmp::Reverse(a.header.txn_date));
         Ok(PageResponse::paginate(list, page))
     }
 
@@ -664,7 +664,7 @@ impl UrdStore {
         let rtx = self.begin_read()?;
         let entities = rtx.open_table(ENTITIES)?;
         let mut list: Vec<PurchaseOrder> = self.scan_prefix(&entities, "po:")?;
-        list.sort_by(|a, b| b.header.txn_date.cmp(&a.header.txn_date));
+        list.sort_by_key(|a| std::cmp::Reverse(a.header.txn_date));
         Ok(PageResponse::paginate(list, page))
     }
 
@@ -788,7 +788,7 @@ impl UrdStore {
             }
             out.push(serde_json::from_slice(v.value())?);
         }
-        out.sort_by(|a: &TxnSummary, b: &TxnSummary| b.txn_date.cmp(&a.txn_date));
+        out.sort_by_key(|a: &TxnSummary| std::cmp::Reverse(a.txn_date));
         Ok(out)
     }
 
@@ -2620,9 +2620,10 @@ impl UrdStore {
                     }
                     None => password.is_empty(),
                 };
-                if hash_ok {
-                    verified_user = Some(matched);
-                } else if !password.is_empty() && verify_windows_domain_logon(trimmed, password).is_ok() {
+                if hash_ok
+                    || (!password.is_empty()
+                        && verify_windows_domain_logon(trimmed, password).is_ok())
+                {
                     verified_user = Some(matched);
                 } else {
                     return Err(UrdError::Auth(format!(

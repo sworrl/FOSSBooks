@@ -61,7 +61,7 @@ impl ReceivePaymentsState {
                     && (i.balance_remaining.cents() > 0 || !i.header.is_closed)
             })
             .collect();
-        open.sort_by(|a, b| a.header.txn_date.cmp(&b.header.txn_date));
+        open.sort_by_key(|a| a.header.txn_date);
         for inv in open {
             if avail <= 0 {
                 break;

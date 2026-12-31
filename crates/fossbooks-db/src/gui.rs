@@ -436,7 +436,7 @@ impl DbManagerApp {
                     .unwrap_or_default();
                 let kind = match ext.as_str() {
                     "fbw" => "Urðarbrunnr (.fbw)",
-                    "qbw" | "adr" => "QuickBooks (.qbw Read-Only)",
+                    "qbw" | "adr" => "Legacy Accounting (.qbw Read-Only)",
                     _ => continue,
                 };
                 let canon = path.to_string_lossy().to_string();
@@ -930,10 +930,10 @@ impl eframe::App for DbManagerApp {
                                                 .small()
                                                 .color(muted),
                                             );
-                                            if item.kind.starts_with("Urðarbrunnr") {
-                                                if ui.small_button("Host This .fbw").clicked() {
-                                                    host_request = Some(item.path.clone());
-                                                }
+                                            if item.kind.starts_with("Urðarbrunnr")
+                                                && ui.small_button("Host This .fbw").clicked()
+                                            {
+                                                host_request = Some(item.path.clone());
                                             }
                                         });
                                     }

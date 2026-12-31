@@ -27,8 +27,8 @@ fn main() {
     let rc = format!(
         r#"1 ICON "{ico_rc}"
 1 VERSIONINFO
-FILEVERSION 27,1,10,0
-PRODUCTVERSION 27,1,10,0
+FILEVERSION 27,1,11,0
+PRODUCTVERSION 27,1,11,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -40,12 +40,13 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "CompanyName", "Falcon Technix\0"
-      VALUE "FileDescription", "FOSSBooks Launcher & Auto-Updater\0"
-      VALUE "FileVersion", "27.001.010\0"
+      VALUE "FileDescription", "Gantry Launcher and Signed Auto-Updater for FOSSBooks\0"
+      VALUE "FileVersion", "27.001.011\0"
       VALUE "InternalName", "fossbooks-launcher.exe\0"
+      VALUE "LegalTrademarks", "Gantry and FOSSBooks are trademarks of Falcon Technix.\0"
       VALUE "OriginalFilename", "fossbooks-launcher.exe\0"
-      VALUE "ProductName", "FOSSBooks 27 Launcher\0"
-      VALUE "ProductVersion", "27.001.010\0"
+      VALUE "ProductName", "Gantry Launcher for FOSSBooks 27\0"
+      VALUE "ProductVersion", "27.001.011\0"
     END
   END
   BLOCK "VarFileInfo"

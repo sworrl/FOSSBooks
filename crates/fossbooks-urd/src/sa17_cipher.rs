@@ -278,7 +278,7 @@ pub fn encode_qb_username(username: &str) -> String {
 pub fn decode_qb_username(db_username: &str) -> Option<String> {
     let s = db_username.trim();
     if s.len() < 2
-        || s.len() % 2 != 0
+        || !s.len().is_multiple_of(2)
         || !s.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return None;

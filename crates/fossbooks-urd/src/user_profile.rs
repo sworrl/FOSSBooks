@@ -71,11 +71,11 @@ pub fn seal_user_password(plain: &str) -> Result<String, String> {
         return Ok(String::new());
     }
     let bytes = plain.as_bytes();
-    let mut in_blob = CRYPT_INTEGER_BLOB {
+    let in_blob = CRYPT_INTEGER_BLOB {
         cbData: bytes.len() as u32,
         pbData: bytes.as_ptr() as *mut u8,
     };
-    let mut ent_blob = CRYPT_INTEGER_BLOB {
+    let ent_blob = CRYPT_INTEGER_BLOB {
         cbData: USER_DPAPI_ENTROPY.len() as u32,
         pbData: USER_DPAPI_ENTROPY.as_ptr() as *mut u8,
     };
@@ -85,9 +85,9 @@ pub fn seal_user_password(plain: &str) -> Result<String, String> {
     };
     let ok = unsafe {
         CryptProtectData(
-            &mut in_blob,
+            &in_blob,
             std::ptr::null(),
-            &mut ent_blob,
+            &ent_blob,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             CRYPTPROTECT_UI_FORBIDDEN,
@@ -121,11 +121,11 @@ pub fn unseal_user_password(sealed: &str) -> Result<String, String> {
     }
     let hex_part = trimmed.strip_prefix("dpapi_cu:").unwrap_or(trimmed);
     let raw = hex::decode(hex_part).map_err(|e| format!("decode sealed password: {e}"))?;
-    let mut in_blob = CRYPT_INTEGER_BLOB {
+    let in_blob = CRYPT_INTEGER_BLOB {
         cbData: raw.len() as u32,
         pbData: raw.as_ptr() as *mut u8,
     };
-    let mut ent_blob = CRYPT_INTEGER_BLOB {
+    let ent_blob = CRYPT_INTEGER_BLOB {
         cbData: USER_DPAPI_ENTROPY.len() as u32,
         pbData: USER_DPAPI_ENTROPY.as_ptr() as *mut u8,
     };
@@ -135,9 +135,9 @@ pub fn unseal_user_password(sealed: &str) -> Result<String, String> {
     };
     let ok = unsafe {
         CryptUnprotectData(
-            &mut in_blob,
+            &in_blob,
             std::ptr::null_mut(),
-            &mut ent_blob,
+            &ent_blob,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             CRYPTPROTECT_UI_FORBIDDEN,

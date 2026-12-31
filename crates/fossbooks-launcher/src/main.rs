@@ -88,11 +88,9 @@ fn sync_launcher_install_dir(launcher_dir: &Path, install_dir: &Path, feed_url: 
     let _ = std::fs::create_dir_all(launcher_dir);
     if let Ok(pretty) = serde_json::to_string_pretty(&val) {
         let tmp = state_path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &pretty).is_ok() {
-            if std::fs::rename(&tmp, &state_path).is_err() {
-                let _ = std::fs::write(&state_path, &pretty);
-                let _ = std::fs::remove_file(&tmp);
-            }
+        if std::fs::write(&tmp, &pretty).is_ok() && std::fs::rename(&tmp, &state_path).is_err() {
+            let _ = std::fs::write(&state_path, &pretty);
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -135,7 +133,7 @@ fn build_config() -> SuiteConfig {
         feed_url_override: Some(feed_override),
         data_dir_override: Some(launcher_dir),
         app_data_root_override: Some(root),
-        window_title_override: Some("FOSSBooks Launcher".into()),
+        window_title_override: Some("Gantry\u{2122} Launcher for FOSSBooks\u{2122}".into()),
         startup_reg_override: Some("FOSSBooksLauncher".into()),
         app_icon_bytes: Some(APP_ICON_PNG.to_vec()),
         managed_server: None,
@@ -148,8 +146,8 @@ fn build_config() -> SuiteConfig {
                 exe_name: Some("fossbooks.exe".into()),
                 linux_exe_name: Some("fossbooks".into()),
                 kind: CardKind::Executable,
-                subtitle: "64-bit wholesale & manufacturing accounting".into(),
-                description: "Double-entry ledger, order-to-cash, PDF/GDI printing, and team handoffs.".into(),
+                subtitle: "Vogur\u{2122} ledger & Ristill\u{2122} print desktop suite".into(),
+                description: "64-bit double-entry accounting, wholesale operations, PDF/GDI printing, and team handoffs.".into(),
                 action_label: Some("LAUNCH".into()),
                 url: None,
                 args: vec![],
@@ -165,7 +163,7 @@ fn build_config() -> SuiteConfig {
                 linux_exe_name: Some("fossbooks-db".into()),
                 kind: CardKind::Executable,
                 subtitle: "Encrypted multi-user database server".into(),
-                description: "Redb copy-on-write store, XChaCha20-Poly1305 AEAD, and SHA-512 audit chain.".into(),
+                description: "Redb copy-on-write vault, XChaCha20-Poly1305 AEAD, Fj\u{00f6}lsvi\u{00f0}r\u{2122} RPC, and SHA-512 audit chain.".into(),
                 action_label: Some("LAUNCH".into()),
                 url: None,
                 args: vec![],
@@ -174,14 +172,14 @@ fn build_config() -> SuiteConfig {
             },
             CardConfig {
                 id: "fossbooks-launcher".into(),
-                prefix: "FOSS".into(),
-                suffix: "Launcher".into(),
+                prefix: "Gan".into(),
+                suffix: "try".into(),
                 accent: "#f59e0b".into(),
                 exe_name: Some("fossbooks-launcher.exe".into()),
                 linux_exe_name: Some("fossbooks-launcher".into()),
                 kind: CardKind::Launcher,
-                subtitle: "System tray updater & suite companion".into(),
-                description: "Tracks signed GitHub Releases, verifies SHA-256 + Authenticode, and launches apps.".into(),
+                subtitle: "Signed tray updater & suite launcher".into(),
+                description: "Tracks Falcon Technix\u{2122} GitHub Releases, verifies SHA-256 + Authenticode, and updates in place.".into(),
                 action_label: Some("SETTINGS".into()),
                 url: None,
                 args: vec![],
@@ -189,17 +187,17 @@ fn build_config() -> SuiteConfig {
                 icon_bytes: Some(ICON_LAUNCHER_PNG.to_vec()),
             },
             CardConfig {
-                id: "fossbooks-setup".into(),
-                prefix: "FOSS".into(),
-                suffix: "Setup".into(),
+                id: "fossbooks-brand-studio".into(),
+                prefix: "Mer".into(),
+                suffix: "kir".into(),
                 accent: "#a78bfa".into(),
-                exe_name: None,
-                linux_exe_name: None,
-                kind: CardKind::Link,
-                subtitle: "Self-contained 64-bit Windows installer".into(),
-                description: "Downloads signed setup packages and offline bundles from GitHub Releases.".into(),
-                action_label: Some("RELEASES".into()),
-                url: Some("https://github.com/sworrl/FOSSBooks/releases/latest".into()),
+                exe_name: Some("fossbooks-brand-studio.exe".into()),
+                linux_exe_name: Some("fossbooks-brand-studio".into()),
+                kind: CardKind::Executable,
+                subtitle: "White-label brand studio & packager".into(),
+                description: "Customizes app chrome, letterheads, palettes, icons, and rebranded installer bundles.".into(),
+                action_label: Some("LAUNCH".into()),
+                url: None,
                 args: vec![],
                 badge_text: None,
                 icon_bytes: Some(ICON_SETUP_PNG.to_vec()),

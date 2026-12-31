@@ -50,7 +50,7 @@ impl Default for VendorCenterState {
 pub enum VendorAction {
     None,
     OpenTab(OpenTab),
-    EnterBillFor(Vendor),
+    EnterBillFor(Box<Vendor>),
     PayBills,
 }
 
@@ -85,7 +85,7 @@ pub fn render_vendor_center(
                 }
                 if toolbar_btn(ui, QbIcon::EnterBills, "Enter Bills...", pal).clicked() {
                     if let Some(v) = snap.vendors.iter().find(|v| Some(&v.list_id) == state.selected_id.as_ref()) {
-                        act = VendorAction::EnterBillFor(v.clone());
+                        act = VendorAction::EnterBillFor(Box::new(v.clone()));
                     } else {
                         act = VendorAction::OpenTab(OpenTab::Bills);
                     }

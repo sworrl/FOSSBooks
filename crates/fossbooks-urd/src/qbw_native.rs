@@ -1902,8 +1902,7 @@ fn parse_entity_fields(strings: &[String]) -> ParsedEntityFields {
         }
         let digits = s.chars().filter(|c| c.is_ascii_digit()).count();
         if phone.is_empty()
-            && digits >= 7
-            && digits <= 15
+            && (7..=15).contains(&digits)
             && s.chars()
                 .all(|c| c.is_ascii_digit() || "()-+. extEXT".contains(c))
         {
