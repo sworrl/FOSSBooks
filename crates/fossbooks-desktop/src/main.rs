@@ -708,6 +708,10 @@ impl eframe::App for ScreenshotHarness {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("fossbooks {}", FOSSBOOKS_VERSION);
+        return Ok(());
+    }
     if let Some(code) = updater::maybe_run_apply_update(&args) {
         std::process::exit(code);
     }
@@ -802,6 +806,18 @@ fn main() -> eframe::Result<()> {
         .or(discovered_dir.clone())
         .unwrap_or_else(fossbooks_print::FormBranding::default_user_branding_dir);
     let email_company = discovered_branding.company_name.clone();
+    let startup_defaults = startup_host::StartupDefaults {
+        company_display_name: if !discovered_branding.default_company_display_name.trim().is_empty() {
+            discovered_branding.default_company_display_name.trim().to_string()
+        } else if discovered_dir.is_some() {
+            discovered_branding.company_name.trim().to_string()
+        } else {
+            String::new()
+        },
+        company_file: discovered_branding.default_company_file.clone(),
+        piparr_url: discovered_branding.default_piparr_url.clone(),
+        urd_server: discovered_branding.default_urd_server.clone(),
+    };
     let initial_branding = discovered_dir.map(|_| discovered_branding);
 
     let initial_theme = theme_override.unwrap_or(ThemeMode::Light);
@@ -834,7 +850,9 @@ fn main() -> eframe::Result<()> {
                     save_dir,
                     email_company,
                 )),
-                Box::new(startup_host::NativeStartupHandle),
+                Box::new(startup_host::NativeStartupHandle::with_defaults(
+                    startup_defaults,
+                )),
                 initial_branding,
                 start_on_company_select,
             );

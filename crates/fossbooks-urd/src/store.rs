@@ -2165,6 +2165,57 @@ impl UrdStore {
         Ok(public)
     }
 
+    /// Imports or refreshes QuickBooks `ISYSUSER` SHA-256 password hashes read-only into this `.fbw` store
+    /// without touching financial entities.
+    pub fn sync_qbw_isys_users(
+        &self,
+        users: &[crate::qbw_native::QbwIsysUser],
+        actor: &str,
+    ) -> Result<usize, UrdError> {
+        let _guard = self.write_gate.lock().unwrap();
+        let wtx = self.begin_write()?;
+        let synced = {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+            let mut meta = wtx.open_table(META)?;
+            let mut count = 0usize;
+            for u in users {
+                if !u.is_hex_qb_user {
+                    continue;
+                }
+                let key = format!("user:{}", u.display_username.to_ascii_lowercase());
+                let existing: Option<StoredCompanyUser> = self.get_encrypted(&entities, &key)?;
+                let rec = StoredCompanyUser {
+                    username: u.display_username.clone(),
+                    db_username: u.db_username.clone(),
+                    role: u.role_hint.clone(),
+                    is_active: true,
+                    sa17_password_blob_hex: u.password_blob.map(hex::encode),
+                    auth_origin: "Synced QBW ISYSUSER".into(),
+                    created_at: existing
+                        .as_ref()
+                        .map(|e| e.created_at)
+                        .unwrap_or_else(Utc::now),
+                    last_login_at: existing.as_ref().and_then(|e| e.last_login_at),
+                };
+                self.put_encrypted(&mut entities, &key, &rec)?;
+                count += 1;
+            }
+            let summary = format!("Synced {count} QuickBooks ISYSUSER account hashes");
+            self.append_audit(
+                &mut audit,
+                &mut meta,
+                actor,
+                "SYNC_QBW_USERS",
+                "qbw:isysuser",
+                summary.as_bytes(),
+            )?;
+            count
+        };
+        wtx.commit()?;
+        Ok(synced)
+    }
+
     pub fn delete_company_user(&self, username: &str, actor: &str) -> Result<(), UrdError> {
         let trimmed = username.trim();
         let key = format!("user:{}", trimmed.to_ascii_lowercase());

@@ -2,11 +2,11 @@
 
 ![FOSSBooks 27 Hero Banner](docs/images/hero-banner.png)
 
-FOSSBooks (`27.001.004`) is a 64-bit pure-Rust double-entry accounting, multi-site inventory, and multi-user ERP suite designed as an on-premise replacement for legacy 32-bit QuickBooks Enterprise Desktop installations.
+FOSSBooks (`27.001.008`) is a 64-bit pure-Rust double-entry accounting, multi-site inventory, and multi-user ERP suite designed as an on-premise replacement for legacy 32-bit QuickBooks Enterprise Desktop installations.
 
 New downloads work standalone out of the box with zero external database dependencies, supporting seven QuickBooks-style industry editions alongside `.IIF` and `QBXML` import, deterministic PDF 1.4 / Win32 GDI printing, team chat record handoffs, and a GitHub-backed Windows tray updater.
 
-> Full onboarding walkthrough: [docs/ONBOARDING.md](docs/ONBOARDING.md) | White-label SDK & customer branding: [docs/BRANDING_SDK.md](docs/BRANDING_SDK.md) | Latest installer & binaries: [Releases (`v27.001.004`)](https://github.com/sworrl/FOSSBooks/releases/latest)
+> Full onboarding walkthrough: [docs/ONBOARDING.md](docs/ONBOARDING.md) | White-label SDK & customer branding: [docs/BRANDING_SDK.md](docs/BRANDING_SDK.md) | Latest installer & binaries: [Releases (`v27.001.008`)](https://github.com/sworrl/FOSSBooks/releases/latest)
 
 ## Supported Industry Editions
 

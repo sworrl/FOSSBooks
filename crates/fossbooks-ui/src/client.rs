@@ -311,6 +311,9 @@ pub fn apply_response(snap: &mut AppSnapshot, resp: RpcResponse) {
         RpcResponse::CompanyUsers(users) => {
             snap.company_users = users;
         }
+        RpcResponse::AuthenticatedUser(u) => {
+            snap.status_message = format!("Authenticated {} ({})", u.username, u.role);
+        }
         RpcResponse::BackupReport(b) => {
             snap.status_message = format!(
                 "Sealed backup verified ({} bytes, {} entities)",
@@ -1067,6 +1070,17 @@ impl BackendBridge for LocalDemoBridge {
                 created_at: Utc::now(),
                 last_login_at: None,
             }]),
+            RpcRequest::AuthenticateUser { username, .. } => {
+                RpcResponse::AuthenticatedUser(CompanyUserAccount {
+                    username: username.trim().to_string(),
+                    role: "Demo User".into(),
+                    is_active: true,
+                    has_password: false,
+                    auth_origin: "Demo".into(),
+                    created_at: Utc::now(),
+                    last_login_at: Some(Utc::now()),
+                })
+            }
             RpcRequest::RunOnboarding { action } => match action {
                 OnboardingRequest::ScanLocalQuickBooks => RpcResponse::OnboardingResult {
                     ok: true,

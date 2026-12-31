@@ -73,8 +73,62 @@ fn open_verified_fbw(fbw_path: &Path) -> Result<(UrdStore, PathBuf), String> {
     Ok((store, key_dir))
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct StartupDefaults {
+    pub company_display_name: String,
+    pub company_file: String,
+    pub piparr_url: String,
+    pub urd_server: String,
+}
+
 #[derive(Default)]
-pub struct NativeStartupHandle;
+pub struct NativeStartupHandle {
+    defaults: StartupDefaults,
+}
+
+impl NativeStartupHandle {
+    pub fn with_defaults(defaults: StartupDefaults) -> Self {
+        Self { defaults }
+    }
+
+    fn resolve_piparr_candidates(&self, qbw_probe: Option<&QbwHeaderProbe>) -> Vec<String> {
+        let mut cands = Vec::new();
+        let add = |list: &mut Vec<String>, url: String| {
+            let trimmed = url.trim().trim_end_matches('/').to_string();
+            if !trimmed.is_empty() && !list.iter().any(|x| x.eq_ignore_ascii_case(&trimmed)) {
+                list.push(trimmed);
+            }
+        };
+        if !self.defaults.piparr_url.trim().is_empty() {
+            add(&mut cands, self.defaults.piparr_url.clone());
+        }
+        if let Some(p) = qbw_probe {
+            let nd_ip = p.nd_server_ip.trim();
+            if !nd_ip.is_empty() {
+                add(&mut cands, format!("http://{nd_ip}:8443"));
+            }
+        }
+        add(&mut cands, "http://127.0.0.1:8443".into());
+        cands
+    }
+
+    fn preferred_company_path(&self) -> Option<String> {
+        let raw = self.defaults.company_file.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        // On RDS host itself, prefer local drive Q:\ if reachable; otherwise use configured path.
+        if let Some(rest) = raw.strip_prefix(r"\\").and_then(|s| s.split_once('\\').map(|x| x.1)) {
+            if let Some(tail) = rest.strip_prefix("QB_DATA\\") {
+                let local_q = format!(r"Q:\QB_DATA\{tail}");
+                if Path::new(&local_q).exists() {
+                    return Some(local_q);
+                }
+            }
+        }
+        Some(raw.to_string())
+    }
+}
 
 fn resolve_db_server_exe() -> Option<PathBuf> {
     if let Ok(cur) = std::env::current_exe() {
@@ -139,7 +193,44 @@ impl StartupHandle for NativeStartupHandle {
     }
 
     fn list_recent(&self) -> Vec<RecentCompanyEntry> {
-        load_current_user_recent_companies()
+        let mut list = load_current_user_recent_companies();
+        if list.is_empty() {
+            let cname = if !self.defaults.company_display_name.trim().is_empty() {
+                self.defaults.company_display_name.trim().to_string()
+            } else {
+                "Company File".into()
+            };
+            if let Some(path) = self.preferred_company_path() {
+                list.push(RecentCompanyEntry {
+                    company_name: cname,
+                    file_path: path,
+                    kind: CompanyFileKind::QuickBooksQbw,
+                    edition: if !self.defaults.piparr_url.trim().is_empty() {
+                        "Live QB + Urðarbrunnr Hybrid".into()
+                    } else {
+                        "QuickBooks (.qbw)".into()
+                    },
+                    last_opened_at: "Default".into(),
+                    multi_user_mode: true,
+                    saved_username: None,
+                    save_login_enabled: false,
+                    sealed_password_b64: None,
+                });
+            } else if !self.defaults.urd_server.trim().is_empty() {
+                list.push(RecentCompanyEntry {
+                    company_name: cname,
+                    file_path: self.defaults.urd_server.trim().to_string(),
+                    kind: CompanyFileKind::LanServer,
+                    edition: "Live QB + Urðarbrunnr Server".into(),
+                    last_opened_at: "Default".into(),
+                    multi_user_mode: true,
+                    saved_username: None,
+                    save_login_enabled: false,
+                    sealed_password_b64: None,
+                });
+            }
+        }
+        list
     }
 
     fn probe_file(&self, path: &str) -> Result<QbwHeaderProbe, String> {
@@ -168,13 +259,56 @@ impl StartupHandle for NativeStartupHandle {
         let mut qbw_login_note: Option<String> = None;
         let (qbw_probe, edition) = match kind {
             CompanyFileKind::QuickBooksQbw => {
-                let probe = probe_qbw_file(Path::new(path_trimmed))?;
-                let login = verify_qbw_user_login(Path::new(path_trimmed), user, password)?;
-                if !login.company_name.trim().is_empty() {
-                    company_name = login.company_name;
+                let p = Path::new(path_trimmed);
+                if p.exists() {
+                    let probe = probe_qbw_file(p)?;
+                    let login = verify_qbw_user_login(p, user, password)?;
+                    if !login.company_name.trim().is_empty()
+                        && self.defaults.company_display_name.trim().is_empty()
+                    {
+                        company_name = login.company_name;
+                    } else if !self.defaults.company_display_name.trim().is_empty() {
+                        company_name = self.defaults.company_display_name.trim().to_string();
+                    }
+                    qbw_login_note = Some(login.note);
+                    (Some(probe), login.edition)
+                } else if !self.defaults.urd_server.trim().is_empty() {
+                    match crate::piparr_live::call_tcp_rpc(
+                        self.defaults.urd_server.trim(),
+                        user,
+                        RpcRequest::AuthenticateUser {
+                            username: user.to_string(),
+                            password: password.to_string(),
+                        },
+                    ) {
+                        Some(RpcResponse::AuthenticatedUser(acct)) => {
+                            if !self.defaults.company_display_name.trim().is_empty() {
+                                company_name = self.defaults.company_display_name.trim().to_string();
+                            }
+                            qbw_login_note = Some(format!(
+                                "Authenticated '{}' ({}) via {} (synced QB ISYSUSER SHA-256)",
+                                acct.username,
+                                acct.role,
+                                self.defaults.urd_server.trim()
+                            ));
+                            (None, "Live QB + Urðarbrunnr Hybrid".to_string())
+                        }
+                        Some(RpcResponse::Error { message, .. }) => {
+                            return Err(message);
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Company file '{}' is not directly reachable and auth server '{}' did not respond.",
+                                path_trimmed,
+                                self.defaults.urd_server.trim()
+                            ));
+                        }
+                    }
+                } else {
+                    return Err(format!(
+                        "Company file not found or not readable: {path_trimmed}"
+                    ));
                 }
-                qbw_login_note = Some(login.note);
-                (Some(probe), login.edition)
             }
             CompanyFileKind::UrdFbw => {
                 let (store, _) = open_verified_fbw(Path::new(path_trimmed))?;
@@ -199,7 +333,42 @@ impl StartupHandle for NativeStartupHandle {
                     (None, "Urðarbrunnr v2 (.fbw)".to_string())
                 }
             }
-            CompanyFileKind::LanServer => (None, "LAN / RDS Multi-User Server".to_string()),
+            CompanyFileKind::LanServer => {
+                if !self.defaults.urd_server.trim().is_empty() || path_trimmed.contains(':') {
+                    let target = if path_trimmed.contains(':') {
+                        path_trimmed
+                    } else {
+                        self.defaults.urd_server.trim()
+                    };
+                    match crate::piparr_live::call_tcp_rpc(
+                        target,
+                        user,
+                        RpcRequest::AuthenticateUser {
+                            username: user.to_string(),
+                            password: password.to_string(),
+                        },
+                    ) {
+                        Some(RpcResponse::AuthenticatedUser(acct)) => {
+                            if !self.defaults.company_display_name.trim().is_empty() {
+                                company_name = self.defaults.company_display_name.trim().to_string();
+                            }
+                            qbw_login_note = Some(format!(
+                                "Authenticated '{}' ({}) on {}",
+                                acct.username, acct.role, target
+                            ));
+                        }
+                        Some(RpcResponse::Error { message, .. }) => {
+                            return Err(message);
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Could not reach Urðarbrunnr auth server at '{target}'."
+                            ));
+                        }
+                    }
+                }
+                (None, "LAN / RDS Multi-User Server".to_string())
+            }
             CompanyFileKind::StandaloneDemo => (None, "Sample Wholesale Company".to_string()),
         };
 
@@ -331,16 +500,73 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                     .map(|b| Box::new(b) as Box<dyn BackendBridge>)
             }
             CompanyFileKind::QuickBooksQbw => {
-                Some(Box::new(QbwReadOnlyBridge::new(res.clone())) as Box<dyn BackendBridge>)
+                let qbw_path_obj = Path::new(&res.file_path);
+                let qbw_users = if qbw_path_obj.exists() {
+                    fossbooks_urd::FastQbwStore::open_read_only(qbw_path_obj)
+                        .ok()
+                        .and_then(|fast| {
+                            fast.scan_catalog_single_pass(Some(1_500))
+                                .ok()
+                                .map(|cat| fast.read_isysuser_accounts(&cat))
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let ctx = crate::piparr_live::HybridCompanyContext {
+                    company_name: res.company_name.clone(),
+                    signed_in_user: res.signed_in_user.clone(),
+                    qbw_file_path: res.file_path.clone(),
+                    qbw_users,
+                    shared_urd_tcp: self.defaults.urd_server.trim().to_string(),
+                };
+                for url in self.resolve_piparr_candidates(res.qbw_probe.as_ref()) {
+                    if let Some(live) = crate::piparr_live::PiparrLiveBridge::try_connect_for_company(
+                        &url,
+                        false,
+                        ctx.clone(),
+                    ) {
+                        return Some(Box::new(live) as Box<dyn BackendBridge>);
+                    }
+                }
+                if qbw_path_obj.exists() {
+                    Some(Box::new(QbwReadOnlyBridge::new(res.clone())) as Box<dyn BackendBridge>)
+                } else if !self.defaults.urd_server.trim().is_empty() {
+                    crate::try_connect_bridge(
+                        crate::Endpoint::Tcp(self.defaults.urd_server.trim().to_string()),
+                        ClientTransportKind::LanTcp,
+                    )
+                    .map(|b| Box::new(b) as Box<dyn BackendBridge>)
+                } else {
+                    None
+                }
             }
             CompanyFileKind::StandaloneDemo => {
                 Some(Box::new(LocalDemoBridge::default()) as Box<dyn BackendBridge>)
             }
-            CompanyFileKind::LanServer => crate::try_connect_bridge(
-                crate::Endpoint::Tcp(res.file_path.clone()),
-                ClientTransportKind::LanTcp,
-            )
-            .map(|b| Box::new(b) as Box<dyn BackendBridge>),
+            CompanyFileKind::LanServer => {
+                let ctx = crate::piparr_live::HybridCompanyContext {
+                    company_name: res.company_name.clone(),
+                    signed_in_user: res.signed_in_user.clone(),
+                    qbw_file_path: String::new(),
+                    qbw_users: Vec::new(),
+                    shared_urd_tcp: res.file_path.clone(),
+                };
+                for url in self.resolve_piparr_candidates(None) {
+                    if let Some(live) = crate::piparr_live::PiparrLiveBridge::try_connect_for_company(
+                        &url,
+                        false,
+                        ctx.clone(),
+                    ) {
+                        return Some(Box::new(live) as Box<dyn BackendBridge>);
+                    }
+                }
+                crate::try_connect_bridge(
+                    crate::Endpoint::Tcp(res.file_path.clone()),
+                    ClientTransportKind::LanTcp,
+                )
+                .map(|b| Box::new(b) as Box<dyn BackendBridge>)
+            }
         }
     }
 
@@ -735,6 +961,27 @@ impl BackendBridge for QbwReadOnlyBridge {
                     .collect();
                 RpcResponse::CompanyUsers(users)
             }
+            RpcRequest::AuthenticateUser { username, password } => {
+                match verify_qbw_user_login(
+                    Path::new(&self.open_result.file_path),
+                    &username,
+                    &password,
+                ) {
+                    Ok(login) => RpcResponse::AuthenticatedUser(CompanyUserAccount {
+                        username: login.username,
+                        role: "QuickBooks User".into(),
+                        is_active: true,
+                        has_password: login.password_verified,
+                        auth_origin: login.auth_method,
+                        created_at: Utc::now(),
+                        last_login_at: Some(Utc::now()),
+                    }),
+                    Err(e) => RpcResponse::Error {
+                        code: 401,
+                        message: e,
+                    },
+                }
+            }
             RpcRequest::VerifyData => {
                 match verify_qbw_crc_integrity(Path::new(&self.open_result.file_path), Some(4096)) {
                     Ok((checked, failures)) => {
@@ -931,7 +1178,7 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
         return Some(1);
     }
 
-    let handle = NativeStartupHandle;
+    let handle = NativeStartupHandle::default();
     let kind = fossbooks_ui::views::company_startup::detect_kind_from_path(path);
     println!("=== FOSSBooks Full Open-File Self-Test ===");
     println!("Path: {path} | Kind: {kind:?}");

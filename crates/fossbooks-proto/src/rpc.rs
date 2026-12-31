@@ -221,6 +221,10 @@ pub enum RpcRequest {
         target_path: String,
     },
     ListCompanyUsers,
+    AuthenticateUser {
+        username: String,
+        password: String,
+    },
     SaveCompanyUser {
         username: String,
         role: String,
@@ -318,6 +322,7 @@ pub enum RpcResponse {
     RebuildDataReport(RebuildDataReport),
     RestoreReport(RestoreReport),
     CompanyUsers(Vec<CompanyUserAccount>),
+    AuthenticatedUser(CompanyUserAccount),
     BackupReport(BackupReportDto),
     CondenseReport(CondenseReportDto),
     LockAcquired(RecordLockInfo),

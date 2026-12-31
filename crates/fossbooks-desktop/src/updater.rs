@@ -169,6 +169,14 @@ pub fn find_launcher_exe() -> Option<PathBuf> {
                 .join("fossbooks-launcher.exe"),
         );
     }
+    if let Ok(pf) = std::env::var("PROGRAMFILES") {
+        candidates.push(
+            PathBuf::from(pf)
+                .join("FOSSBooks")
+                .join("fossbooks-launcher.exe"),
+        );
+    }
+    candidates.push(PathBuf::from(r"C:\Program Files\FOSSBooks\fossbooks-launcher.exe"));
     candidates.into_iter().find(|p| p.exists())
 }
 
@@ -313,11 +321,31 @@ fn updater_root() -> Option<PathBuf> {
 
 pub fn load_settings() -> UpdaterSettings {
     let mut cfg = UpdaterSettings::default();
+    let (brand, _) = fossbooks_print::FormBranding::discover_active(None, "FOSSBooks 27");
+    if !brand.upstream_feed_url.trim().is_empty() {
+        cfg.feed_url = brand.upstream_feed_url;
+    }
+    if let Some(root) = launcher_data_root() {
+        let gantry_state = root.join("installed.json");
+        if let Ok(raw) = fs::read_to_string(gantry_state) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(feed) = val.get("feed_url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                    cfg.feed_url = feed.to_string();
+                }
+                if let Some(ch) = val.get("channel").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                    cfg.channel = ch.to_string();
+                }
+            }
+        }
+    }
     if let Some(root) = updater_root() {
         let p = root.join("installed.json");
         if let Ok(raw) = fs::read_to_string(p) {
             if let Ok(mut loaded) = serde_json::from_str::<UpdaterSettings>(&raw) {
                 loaded.current_version = FOSSBOOKS_VERSION.to_string();
+                if loaded.feed_url.trim().is_empty() {
+                    loaded.feed_url = cfg.feed_url.clone();
+                }
                 cfg = loaded;
             }
         }
@@ -551,7 +579,73 @@ fn pick_preferred_asset(rel: &ReleaseManifestInfo) -> Option<&ReleaseAssetInfo> 
         .or_else(|| rel.assets.first())
 }
 
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".fb_write_probe_{}", std::process::id()));
+    match fs::write(&probe, b"ok") {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 fn perform_install(cfg: &UpdaterSettings, rel: &ReleaseManifestInfo) -> UpdaterEvent {
+    let cur_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    if let Some(dir) = &cur_dir {
+        if !is_dir_writable(dir) {
+            return UpdaterEvent::InstallFailed(format!(
+                "Updates in '{}' require admin rights. The domain SYSTEM updater (Gantry) applies updates automatically, or run FOSSBooks Launcher as Administrator.",
+                dir.display()
+            ));
+        }
+    }
+
+    if let (Some(launcher), Some(dir)) = (find_launcher_exe(), cur_dir.as_ref()) {
+        let mut cmd = Command::new(&launcher);
+        cmd.args([
+            "--update-now",
+            "--install-dir",
+            &dir.to_string_lossy(),
+            "--feed",
+            cfg.feed_url.trim(),
+        ]);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let detail = stdout
+                    .lines()
+                    .filter(|l| l.contains("[PASS]") || l.contains("[OK]"))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                return UpdaterEvent::ReadyToRestart {
+                    version: rel.version.clone(),
+                    staged_path: dir.to_string_lossy().into_owned(),
+                    status: if detail.is_empty() {
+                        format!("Gantry updated binaries to v{}. Restart FOSSBooks to load the new build.", rel.version)
+                    } else {
+                        format!("Gantry: {detail}")
+                    },
+                };
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let msg = if !stderr.is_empty() { stderr } else { stdout };
+                return UpdaterEvent::InstallFailed(format!("Gantry update failed: {msg}"));
+            }
+            Err(_) => {
+                // Fall back to direct installer helper below
+            }
+        }
+    }
+
     let Some(asset) = pick_preferred_asset(rel) else {
         return UpdaterEvent::InstallFailed("No downloadable Windows asset in manifest".into());
     };

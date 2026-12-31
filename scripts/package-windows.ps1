@@ -1,6 +1,6 @@
 ﻿param(
     [string]$Thumbprint = "1DD591FE302792619448B852E6D30BB4CAB30833",
-    [string]$Version = "27.001.007",
+    [string]$Version = "27.001.008",
     [string]$Channel = "stable",
     [string]$BrandingDir = "",
     [string]$ClientTag = ""
@@ -180,6 +180,7 @@ foreach ($f in @($distSetup, $distApp, $distDb, $distLauncher, $distStudio)) {
             thumbprint = $v.SignerCertificate.Thumbprint
             size = $sz
             notes = $ci.notes
+            platform = "windows"
         }
     }
     Write-Host ("VERIFIED | {0,-34} | {1,10} bytes | Status={2} | Thumbprint={3}" -f $leaf, $sz, $v.Status, $v.SignerCertificate.Thumbprint)

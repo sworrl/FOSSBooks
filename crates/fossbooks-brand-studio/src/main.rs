@@ -735,6 +735,10 @@ fn render_live_app_mockup(
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("fossbooks-brand-studio {FOSSBOOKS_VERSION}");
+        return Ok(());
+    }
     let mut build_mode = false;
     let mut brand_dir: Option<PathBuf> = None;
     let mut source_dir: Option<PathBuf> = None;

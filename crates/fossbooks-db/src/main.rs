@@ -38,6 +38,10 @@ fn split_port(addr: &str, fallback: &str) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("fossbooks-db {}", fossbooks_core::FOSSBOOKS_VERSION);
+        return;
+    }
     let mut data_dir = default_data_dir();
     let mut company_file: Option<PathBuf> = None;
     let mut pipe_name = DEFAULT_PIPE_NAME.to_string();
@@ -45,6 +49,7 @@ fn main() {
     let mut http_addr = DEFAULT_HTTP_ADDR.to_string();
     let mut seed_demo = false;
     let mut import_dir: Option<PathBuf> = None;
+    let mut sync_qbw_users: Option<PathBuf> = None;
     let mut verify_only = false;
     let mut backup_out: Option<PathBuf> = None;
     let mut web_dist: Option<PathBuf> = None;
@@ -85,6 +90,11 @@ fn main() {
             }
             "--import-piparr" if i + 1 < args.len() => {
                 import_dir = Some(PathBuf::from(&args[i + 1]));
+                headless = true;
+                i += 2;
+            }
+            "--sync-qbw-users" if i + 1 < args.len() => {
+                sync_qbw_users = Some(PathBuf::from(&args[i + 1]));
                 headless = true;
                 i += 2;
             }
@@ -137,6 +147,7 @@ fn main() {
             http_addr,
             seed_demo,
             import_dir,
+            sync_qbw_users,
             verify_only,
             backup_out,
             web_dist,
@@ -171,6 +182,7 @@ async fn run_headless(
     http_addr: String,
     seed_demo: bool,
     import_dir: Option<PathBuf>,
+    sync_qbw_users: Option<PathBuf>,
     verify_only: bool,
     backup_out: Option<PathBuf>,
     web_dist: Option<PathBuf>,
@@ -212,6 +224,30 @@ async fn run_headless(
             "piparr import complete: files={}, records={}",
             report.files_scanned, report.records_imported
         );
+    }
+
+    if let Some(qbw_path) = sync_qbw_users {
+        let fast = fossbooks_urd::FastQbwStore::open_read_only(&qbw_path)
+            .unwrap_or_else(|e| {
+                error!("open read-only qbw '{}': {e}", qbw_path.display());
+                std::process::exit(1);
+            });
+        let cat = fast.scan_catalog_single_pass(Some(1_500)).unwrap_or_else(|e| {
+            error!("scan qbw catalog '{}': {e}", qbw_path.display());
+            std::process::exit(1);
+        });
+        let users = fast.read_isysuser_accounts(&cat);
+        let synced = store
+            .sync_qbw_isys_users(&users, "qbw-user-sync")
+            .unwrap_or_else(|e| {
+                error!("sync qbw users into fbw: {e}");
+                std::process::exit(1);
+            });
+        println!("SYNCED_QBW_USERS={synced}");
+        info!("synced {synced} ISYSUSER accounts read-only from {}", qbw_path.display());
+        if !verify_only && backup_out.is_none() {
+            return;
+        }
     }
 
     if verify_only {

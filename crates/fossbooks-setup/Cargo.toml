@@ -9,6 +9,7 @@ name = "fossbooks-setup"
 path = "src/main.rs"
 
 [dependencies]
+fossbooks-core.workspace = true
 eframe.workspace = true
 egui.workspace = true
 image.workspace = true

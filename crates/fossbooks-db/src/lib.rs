@@ -342,6 +342,10 @@ fn dispatch_blocking(state: &ServerState, actor: &str, req: RpcRequest) -> RpcRe
         RpcRequest::ListCompanyUsers => Ok(RpcResponse::CompanyUsers(
             state.store.list_company_users()?,
         )),
+        RpcRequest::AuthenticateUser { username, password } => {
+            let acct = state.store.authenticate_user(&username, &password)?;
+            Ok(RpcResponse::AuthenticatedUser(acct))
+        }
         RpcRequest::SaveCompanyUser {
             username,
             role,

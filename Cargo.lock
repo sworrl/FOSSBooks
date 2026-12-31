@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "fossbooks-brand-studio"
-version = "27.1.7"
+version = "27.1.8"
 dependencies = [
  "chrono",
  "eframe",
@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "fossbooks-core"
-version = "27.1.7"
+version = "27.1.8"
 dependencies = [
  "chrono",
  "getrandom 0.2.17",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "fossbooks-db"
-version = "27.1.7"
+version = "27.1.8"
 dependencies = [
  "axum",
  "chrono",
@@ -983,7 +983,7 @@ dependencies = [
 
 [[package]]
 name = "fossbooks-desktop"
-version = "27.1.7"
+version = "27.1.8"
 dependencies = [
  "chrono",
  "eframe",
@@ -1005,16 +1005,17 @@ dependencies = [
 
 [[package]]
 name = "fossbooks-launcher"
-version = "27.1.7"
+version = "27.1.8"
 dependencies = [
  "fossbooks-core",
  "fossbooks-print",
  "gantry",
+ "serde_json",
 ]
 
 [[package]]
 name = "fossbooks-print"
-version = "27.1.7"
+version = "27.1.8"
 dependencies = [
  "chrono",
  "fossbooks-core",
@@ -1026,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "fossbooks-proto"
-version = "27.1.7"
+version = "27.1.8"
 dependencies = [
  "chrono",
  "fossbooks-core",
@@ -1041,17 +1042,18 @@ dependencies = [
 
 [[package]]
 name = "fossbooks-setup"
-version = "27.1.7"
+version = "27.1.8"
 dependencies = [
  "eframe",
  "egui",
  "flate2",
+ "fossbooks-core",
  "image",
 ]
 
 [[package]]
 name = "fossbooks-ui"
-version = "27.1.7"
+version = "27.1.8"
 dependencies = [
  "chrono",
  "eframe",
@@ -1067,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "fossbooks-urd"
-version = "27.1.7"
+version = "27.1.8"
 dependencies = [
  "chacha20poly1305",
  "chrono",
@@ -1091,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "fossbooks-web"
-version = "27.1.7"
+version = "27.1.8"
 dependencies = [
  "eframe",
  "egui",

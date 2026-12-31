@@ -2,6 +2,7 @@
 
 use egui::{Color32, ColorImage, CornerRadius, RichText, Stroke, TextureHandle, TextureOptions};
 use flate2::read::GzDecoder;
+use fossbooks_core::FOSSBOOKS_VERSION;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,8 @@ struct InstallOptions {
     create_shortcuts: bool,
     register_windows: bool,
     start_launcher_with_windows: bool,
+    all_users: bool,
+    preserve_branding: bool,
     launch_after: bool,
 }
 
@@ -42,7 +45,34 @@ impl Default for InstallOptions {
             create_shortcuts: true,
             register_windows: true,
             start_launcher_with_windows: false,
+            all_users: false,
+            preserve_branding: false,
             launch_after: true,
+        }
+    }
+}
+
+fn write_file_hot_swap(dest: &Path, bytes: &[u8]) -> Result<bool, String> {
+    match fs::write(dest, bytes) {
+        Ok(()) => Ok(false),
+        Err(first_err) => {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let backup_name = format!(
+                "{}.pre-{ts}",
+                dest.file_name().and_then(|s| s.to_str()).unwrap_or("bin")
+            );
+            let bak = dest.with_file_name(backup_name);
+            if dest.exists() {
+                if fs::rename(dest, &bak).is_ok() {
+                    fs::write(dest, bytes)
+                        .map_err(|e| format!("write {} after rename-aside: {e}", dest.display()))?;
+                    return Ok(true);
+                }
+            }
+            Err(format!("write {}: {first_err}", dest.display()))
         }
     }
 }
@@ -97,13 +127,21 @@ fn install_fossbooks(opts: &InstallOptions) -> Result<Vec<String>, String> {
         if rel == "fossbooks-db.exe" && !opts.install_db_server {
             continue;
         }
-        let clean_rel = rel.trim_start_matches(['/', '\\']);
-        let dest = install_root.join(clean_rel);
+        let clean_rel = rel.trim_start_matches(['/', '\\']).replace('\\', "/");
+        let dest = install_root.join(&clean_rel);
+        if opts.preserve_branding && clean_rel.starts_with("branding/") && dest.exists() {
+            logs.push(format!("Preserved existing {clean_rel}"));
+            continue;
+        }
         if let Some(p) = dest.parent() {
             fs::create_dir_all(p).map_err(|e| format!("mkdir {}: {e}", p.display()))?;
         }
-        fs::write(&dest, &bytes).map_err(|e| format!("write {}: {e}", dest.display()))?;
-        logs.push(format!("Installed {clean_rel} ({} bytes)", bytes.len()));
+        let swapped = write_file_hot_swap(&dest, &bytes)?;
+        if swapped {
+            logs.push(format!("Hot-swapped {clean_rel} ({} bytes; previous kept as .pre-*)", bytes.len()));
+        } else {
+            logs.push(format!("Installed {clean_rel} ({} bytes)", bytes.len()));
+        }
     }
 
     let db_exe = install_root.join("fossbooks-db.exe");
@@ -155,21 +193,30 @@ Write-Host "FOSSBooks removed. Data preserved at: {}"
 
     #[cfg(windows)]
     if opts.register_windows {
-        register_hkcu(&install_root, &app_exe, &uninstall_script)?;
-        logs.push("Registered .fbw file association and Windows Uninstall entry (HKCU)".into());
+        register_windows_keys(&install_root, &app_exe, &uninstall_script, opts.all_users)?;
+        logs.push(format!(
+            "Registered .fbw file association and Windows Uninstall entry ({})",
+            if opts.all_users { "HKLM / All Users" } else { "HKCU" }
+        ));
     }
 
     #[cfg(windows)]
     if opts.create_shortcuts {
-        create_shortcuts(&install_root, &data_root)?;
-        logs.push("Created Desktop and Start Menu shortcuts".into());
+        create_shortcuts(&install_root, &data_root, opts.all_users)?;
+        logs.push(format!(
+            "Created Desktop and Start Menu shortcuts ({})",
+            if opts.all_users { "All Users" } else { "Current User" }
+        ));
     }
 
     #[cfg(windows)]
     {
-        configure_windows_startup(&launcher_exe, opts.start_launcher_with_windows)?;
+        configure_windows_startup(&launcher_exe, opts.start_launcher_with_windows, opts.all_users)?;
         if opts.start_launcher_with_windows {
-            logs.push("Enabled Windows startup for FOSSBooks Launcher (HKCU Run)".into());
+            logs.push(format!(
+                "Enabled Windows startup for FOSSBooks Launcher ({} Run)",
+                if opts.all_users { "HKLM" } else { "HKCU" }
+            ));
         } else {
             logs.push("Windows startup for FOSSBooks Launcher left off (opt-in)".into());
         }
@@ -187,25 +234,31 @@ Write-Host "FOSSBooks removed. Data preserved at: {}"
 }
 
 #[cfg(windows)]
-fn register_hkcu(install_root: &Path, app_exe: &Path, uninstall_ps: &Path) -> Result<(), String> {
+fn register_windows_keys(
+    install_root: &Path,
+    app_exe: &Path,
+    uninstall_ps: &Path,
+    all_users: bool,
+) -> Result<(), String> {
+    let hive = if all_users { "HKLM:" } else { "HKCU:" };
     let file_ico = install_root.join(r"icons\fossbooks-file.ico");
     let app_ico = install_root.join(r"icons\fossbooks.ico");
     let script = format!(
         r#"
 $ErrorActionPreference = 'Stop'
-New-Item -Path 'HKCU:\Software\Classes\.fbw' -Force | Out-Null
-Set-ItemProperty -Path 'HKCU:\Software\Classes\.fbw' -Name '(Default)' -Value 'FOSSBooks.CompanyFile'
-New-Item -Path 'HKCU:\Software\Classes\FOSSBooks.CompanyFile' -Force | Out-Null
-Set-ItemProperty -Path 'HKCU:\Software\Classes\FOSSBooks.CompanyFile' -Name '(Default)' -Value 'FOSSBooks Company File'
-New-Item -Path 'HKCU:\Software\Classes\FOSSBooks.CompanyFile\DefaultIcon' -Force | Out-Null
-Set-ItemProperty -Path 'HKCU:\Software\Classes\FOSSBooks.CompanyFile\DefaultIcon' -Name '(Default)' -Value '{},0'
-New-Item -Path 'HKCU:\Software\Classes\FOSSBooks.CompanyFile\shell\open\command' -Force | Out-Null
-Set-ItemProperty -Path 'HKCU:\Software\Classes\FOSSBooks.CompanyFile\shell\open\command' -Name '(Default)' -Value '"{}" "%1"'
+New-Item -Path '{hive}\Software\Classes\.fbw' -Force | Out-Null
+Set-ItemProperty -Path '{hive}\Software\Classes\.fbw' -Name '(Default)' -Value 'FOSSBooks.CompanyFile'
+New-Item -Path '{hive}\Software\Classes\FOSSBooks.CompanyFile' -Force | Out-Null
+Set-ItemProperty -Path '{hive}\Software\Classes\FOSSBooks.CompanyFile' -Name '(Default)' -Value 'FOSSBooks Company File'
+New-Item -Path '{hive}\Software\Classes\FOSSBooks.CompanyFile\DefaultIcon' -Force | Out-Null
+Set-ItemProperty -Path '{hive}\Software\Classes\FOSSBooks.CompanyFile\DefaultIcon' -Name '(Default)' -Value '{},0'
+New-Item -Path '{hive}\Software\Classes\FOSSBooks.CompanyFile\shell\open\command' -Force | Out-Null
+Set-ItemProperty -Path '{hive}\Software\Classes\FOSSBooks.CompanyFile\shell\open\command' -Name '(Default)' -Value '"{}" "%1"'
 
-$un = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FOSSBooks'
+$un = '{hive}\Software\Microsoft\Windows\CurrentVersion\Uninstall\FOSSBooks'
 New-Item -Path $un -Force | Out-Null
 Set-ItemProperty -Path $un -Name 'DisplayName' -Value 'FOSSBooks 27 Enterprise'
-Set-ItemProperty -Path $un -Name 'DisplayVersion' -Value '27.001.004'
+Set-ItemProperty -Path $un -Name 'DisplayVersion' -Value '{FOSSBOOKS_VERSION}'
 Set-ItemProperty -Path $un -Name 'Publisher' -Value 'Falcon Technix'
 Set-ItemProperty -Path $un -Name 'DisplayIcon' -Value '{}'
 Set-ItemProperty -Path $un -Name 'InstallLocation' -Value '{}'
@@ -230,17 +283,19 @@ Set-ItemProperty -Path $un -Name 'NoRepair' -Value 1 -Type DWord
 }
 
 #[cfg(windows)]
-fn create_shortcuts(install_root: &Path, data_root: &Path) -> Result<(), String> {
+fn create_shortcuts(install_root: &Path, data_root: &Path, all_users: bool) -> Result<(), String> {
     let app_exe = install_root.join("fossbooks.exe");
     let db_exe = install_root.join("fossbooks-db.exe");
     let launcher_exe = install_root.join("fossbooks-launcher.exe");
     let app_ico = install_root.join(r"icons\fossbooks.ico");
     let db_ico = install_root.join(r"icons\fossbooks-db.ico");
+    let desk_folder = if all_users { "CommonDesktopDirectory" } else { "Desktop" };
+    let prog_folder = if all_users { "CommonPrograms" } else { "Programs" };
     let script = format!(
         r#"
 $ErrorActionPreference = 'Stop'
 $ws = New-Object -ComObject WScript.Shell
-$desk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'FOSSBooks.lnk'
+$desk = Join-Path ([Environment]::GetFolderPath('{desk_folder}')) 'FOSSBooks.lnk'
 $s1 = $ws.CreateShortcut($desk)
 $s1.TargetPath = '{}'
 $s1.WorkingDirectory = '{}'
@@ -248,7 +303,7 @@ $s1.IconLocation = '{},0'
 $s1.Description = 'FOSSBooks Enterprise 27'
 $s1.Save()
 
-$smDir = Join-Path ([Environment]::GetFolderPath('Programs')) 'FOSSBooks'
+$smDir = Join-Path ([Environment]::GetFolderPath('{prog_folder}')) 'FOSSBooks'
 New-Item -ItemType Directory -Force -Path $smDir | Out-Null
 
 $s2 = $ws.CreateShortcut((Join-Path $smDir 'FOSSBooks.lnk'))
@@ -295,7 +350,7 @@ $s4.Save()
 }
 
 #[cfg(windows)]
-fn configure_windows_startup(launcher_exe: &Path, enabled: bool) -> Result<(), String> {
+fn configure_windows_startup(launcher_exe: &Path, enabled: bool, all_users: bool) -> Result<(), String> {
     if let Ok(appdata) = std::env::var("APPDATA") {
         let legacy = PathBuf::from(appdata)
             .join("Microsoft")
@@ -309,14 +364,18 @@ fn configure_windows_startup(launcher_exe: &Path, enabled: bool) -> Result<(), S
         }
     }
 
-    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let run_key = if all_users {
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run"
+    } else {
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+    };
     const RUN_VAL: &str = "FOSSBooksLauncher";
     if enabled && launcher_exe.exists() {
         let reg_val = format!("\"{}\" --tray", launcher_exe.display());
         let out = Command::new("reg")
             .args([
                 "add",
-                RUN_KEY,
+                run_key,
                 "/v",
                 RUN_VAL,
                 "/t",
@@ -332,7 +391,7 @@ fn configure_windows_startup(launcher_exe: &Path, enabled: bool) -> Result<(), S
         }
     } else {
         let _ = Command::new("reg")
-            .args(["delete", RUN_KEY, "/v", RUN_VAL, "/f"])
+            .args(["delete", run_key, "/v", RUN_VAL, "/f"])
             .output();
     }
     Ok(())
@@ -351,7 +410,7 @@ impl SetupWizardApp {
         Self {
             opts: InstallOptions::default(),
             banner: None,
-            logs: vec!["Ready to install FOSSBooks 27.001.004 (64-bit).".into()],
+            logs: vec![format!("Ready to install FOSSBooks {FOSSBOOKS_VERSION} (64-bit).")],
             error: None,
             done: false,
         }
@@ -506,8 +565,14 @@ fn load_setup_icon() -> Option<Arc<egui::IconData>> {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("fossbooks-setup {FOSSBOOKS_VERSION}");
+        return Ok(());
+    }
     let mut silent = false;
     let mut opts = InstallOptions::default();
+    let mut custom_dir = false;
+    let mut custom_data = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -516,12 +581,28 @@ fn main() -> eframe::Result<()> {
                 silent = true;
                 i += 1;
             }
+            "--all-users" => {
+                opts.all_users = true;
+                if !custom_dir {
+                    opts.install_dir = r"C:\Program Files\FOSSBooks".into();
+                }
+                if !custom_data {
+                    opts.data_dir = r"C:\ProgramData\FOSSBooks\data".into();
+                }
+                i += 1;
+            }
+            "--preserve-branding" => {
+                opts.preserve_branding = true;
+                i += 1;
+            }
             "--dir" if i + 1 < args.len() => {
                 opts.install_dir = args[i + 1].clone();
+                custom_dir = true;
                 i += 2;
             }
             "--data-dir" if i + 1 < args.len() => {
                 opts.data_dir = args[i + 1].clone();
+                custom_data = true;
                 i += 2;
             }
             "--no-shortcuts" => {
@@ -568,7 +649,7 @@ fn main() -> eframe::Result<()> {
     }
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("FOSSBooks 27.001.004 Setup")
+        .with_title(format!("FOSSBooks {FOSSBOOKS_VERSION} Setup"))
         .with_inner_size([680.0, 485.0])
         .with_resizable(false);
     if let Some(ico) = load_setup_icon() {

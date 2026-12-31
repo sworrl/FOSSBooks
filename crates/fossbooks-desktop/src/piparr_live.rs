@@ -10,7 +10,9 @@ use fossbooks_core::{
 use fossbooks_urd::import_qb::{
     create_fresh_urd_company, import_auto_file, scan_quickbooks_environment,
 };
-use fossbooks_urd::{load_or_create_master_key, DerivedKeys, UrdStore};
+use fossbooks_urd::{
+    load_or_create_master_key, verify_qbw_crc_integrity, DerivedKeys, QbwIsysUser, UrdStore,
+};
 use fossbooks_proto::rpc::LookupsBundle;
 use fossbooks_proto::{
     AuditEntryDto, ChainReportDto, ClientTransportKind, DataSourceEntry, DataSourceOrigin,
@@ -37,6 +39,15 @@ pub struct PiparrLiveBridge {
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
 }
 
+#[derive(Clone, Default)]
+pub struct HybridCompanyContext {
+    pub company_name: String,
+    pub signed_in_user: String,
+    pub qbw_file_path: String,
+    pub qbw_users: Vec<QbwIsysUser>,
+    pub shared_urd_tcp: String,
+}
+
 impl BackendBridge for PiparrLiveBridge {
     fn transport_kind(&self) -> ClientTransportKind {
         ClientTransportKind::PiparrLiveVpn
@@ -61,6 +72,18 @@ impl BackendBridge for PiparrLiveBridge {
 
 impl PiparrLiveBridge {
     pub fn try_connect(base_url: &str, allow_live_writes: bool) -> Option<Self> {
+        Self::try_connect_for_company(
+            base_url,
+            allow_live_writes,
+            HybridCompanyContext::default(),
+        )
+    }
+
+    pub fn try_connect_for_company(
+        base_url: &str,
+        allow_live_writes: bool,
+        company_ctx: HybridCompanyContext,
+    ) -> Option<Self> {
         let host_port = parse_host_port(base_url).ok()?;
         let normalized_url = base_url.trim_end_matches('/').to_string();
 
@@ -80,20 +103,30 @@ impl PiparrLiveBridge {
             };
 
             rt.block_on(async move {
-                let mut client = LiveWorker::new(normalized_url, host_port, !allow_live_writes);
-
-                let health_ok = matches!(
-                    http_request(
-                        &client.host_port,
-                        "GET",
-                        "/healthz",
-                        None,
-                        None,
-                        Duration::from_millis(2500)
-                    )
-                    .await,
-                    Ok((200, _))
+                let mut client = LiveWorker::new(
+                    normalized_url,
+                    host_port,
+                    !allow_live_writes,
+                    company_ctx,
                 );
+
+                let health_ok = match http_request_with_cookies(
+                    &client.host_port,
+                    "GET",
+                    "/healthz",
+                    None,
+                    None,
+                    None,
+                    Duration::from_millis(2500),
+                )
+                .await
+                {
+                    Ok((200, _, cookies)) => {
+                        client.ingest_cookies(cookies);
+                        true
+                    }
+                    _ => false,
+                };
                 if !health_ok {
                     let _ = ready_tx.send(false);
                     return;
@@ -129,6 +162,7 @@ impl PiparrLiveBridge {
 
                         let host_port = client.host_port.clone();
                         let tok = client.ensure_token().await.ok();
+                        let cookie_hdr = client.cookie_header();
                         let custs_by_name = client.customers_by_name.clone();
                         let cache = client.invoice_detail_cache.clone();
                         let rtx = resp_tx.clone();
@@ -137,6 +171,7 @@ impl PiparrLiveBridge {
                             let resp = fetch_invoice_detail_async(
                                 &host_port,
                                 tok.as_deref(),
+                                cookie_hdr.as_deref(),
                                 &ref_number,
                                 txn_id.as_deref(),
                                 &cache_key,
@@ -178,9 +213,14 @@ struct LiveWorker {
     base_url: String,
     host_port: String,
     session_token: Option<String>,
+    cookies: BTreeMap<String, String>,
     read_only: bool,
     session_id: String,
     actor: String,
+    company_display_name: String,
+    qbw_file_path: String,
+    qbw_users: Vec<QbwIsysUser>,
+    shared_urd_tcp: String,
     company_file: String,
     accounts_total: u64,
     cust_count: u64,
@@ -207,10 +247,24 @@ struct LiveWorker {
 }
 
 impl LiveWorker {
-    fn new(base_url: String, host_port: String, read_only: bool) -> Self {
-        let actor = std::env::var("USERNAME")
-            .or_else(|_| std::env::var("USER"))
-            .unwrap_or_else(|_| "operator".into());
+    fn new(
+        base_url: String,
+        host_port: String,
+        read_only: bool,
+        company_ctx: HybridCompanyContext,
+    ) -> Self {
+        let actor = if !company_ctx.signed_in_user.trim().is_empty() {
+            company_ctx.signed_in_user.trim().to_string()
+        } else {
+            std::env::var("USERNAME")
+                .or_else(|_| std::env::var("USER"))
+                .unwrap_or_else(|_| "operator".into())
+        };
+        let company_display_name = if !company_ctx.company_name.trim().is_empty() {
+            format!("{} (LIVE QB + URD)", company_ctx.company_name.trim())
+        } else {
+            "FOSSBooks Live Company (QB + URD)".into()
+        };
         let write_mode = if read_only {
             WriteMode::ReadOnlyVetting
         } else {
@@ -220,9 +274,14 @@ impl LiveWorker {
             base_url,
             host_port,
             session_token: None,
+            cookies: BTreeMap::new(),
             read_only,
             session_id: format!("live-vpn-{}", uuid::Uuid::new_v4()),
             actor,
+            company_display_name,
+            qbw_file_path: company_ctx.qbw_file_path,
+            qbw_users: company_ctx.qbw_users,
+            shared_urd_tcp: company_ctx.shared_urd_tcp,
             company_file: String::new(),
             accounts_total: 0,
             cust_count: 0,
@@ -256,6 +315,36 @@ impl LiveWorker {
         }
     }
 
+    fn ingest_cookies(&mut self, set_cookies: Vec<String>) {
+        for raw in set_cookies {
+            let pair = raw.split(';').next().unwrap_or("").trim();
+            if let Some((k, v)) = pair.split_once('=') {
+                let name = k.trim();
+                let val = v.trim();
+                if !name.is_empty() {
+                    if val.is_empty() {
+                        self.cookies.remove(name);
+                    } else {
+                        self.cookies.insert(name.to_string(), val.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fn cookie_header(&self) -> Option<String> {
+        if self.cookies.is_empty() {
+            return None;
+        }
+        let s = self
+            .cookies
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Some(s)
+    }
+
     fn ensure_urd_store(&mut self) -> Result<&UrdStore, String> {
         if self.urd_store.is_none() {
             let root = urd_primary_dir()
@@ -264,7 +353,7 @@ impl LiveWorker {
             if !db_path.exists() {
                 create_fresh_urd_company(
                     &root,
-                    "Northwind Wholesale (URD Beta Store)",
+                    &self.company_display_name,
                     &format!("FOSSBooks {}", FOSSBOOKS_VERSION),
                     &self.actor,
                 )
@@ -274,6 +363,9 @@ impl LiveWorker {
                 .map_err(|e| format!("URD master key: {e}"))?;
             let keys = DerivedKeys::from_master(&master).map_err(|e| format!("URD keys: {e}"))?;
             let store = UrdStore::open(&db_path, keys).map_err(|e| format!("Open URD: {e}"))?;
+            if !self.qbw_users.is_empty() {
+                let _ = store.sync_qbw_isys_users(&self.qbw_users, "qbw-user-sync");
+            }
             self.urd_store = Some(store);
         }
         Ok(self.urd_store.as_ref().unwrap())
@@ -328,15 +420,18 @@ impl LiveWorker {
         if let Some(t) = &self.session_token {
             return Ok(t.clone());
         }
-        let (code, body) = http_request(
+        let cookie_hdr = self.cookie_header();
+        let (code, body, set_cookies) = http_request_with_cookies(
             &self.host_port,
             "GET",
             "/api/session/token",
             None,
+            cookie_hdr.as_deref(),
             None,
             Duration::from_secs(5),
         )
         .await?;
+        self.ingest_cookies(set_cookies);
         if code != 200 {
             return Err(format!("HTTP {code} fetching /api/session/token"));
         }
@@ -354,20 +449,33 @@ impl LiveWorker {
 
     async fn api_get_json_timeout(&mut self, path: &str, timeout: Duration) -> Result<Value, String> {
         let tok = self.ensure_token().await?;
-        let (mut code, mut body) =
-            http_request(&self.host_port, "GET", path, Some(&tok), None, timeout).await?;
+        let cookie_hdr = self.cookie_header();
+        let (mut code, mut body, sc) = http_request_with_cookies(
+            &self.host_port,
+            "GET",
+            path,
+            Some(&tok),
+            cookie_hdr.as_deref(),
+            None,
+            timeout,
+        )
+        .await?;
+        self.ingest_cookies(sc);
         if code == 401 || code == 403 {
             self.session_token = None;
             let new_tok = self.ensure_token().await?;
-            let retry = http_request(
+            let ch = self.cookie_header();
+            let retry = http_request_with_cookies(
                 &self.host_port,
                 "GET",
                 path,
                 Some(&new_tok),
+                ch.as_deref(),
                 None,
                 timeout,
             )
             .await?;
+            self.ingest_cookies(retry.2);
             code = retry.0;
             body = retry.1;
         }
@@ -383,27 +491,33 @@ impl LiveWorker {
 
     async fn api_post_json(&mut self, path: &str, json_body: &str) -> Result<(u16, String), String> {
         let tok = self.ensure_token().await?;
-        let (mut code, mut body) = http_request(
+        let cookie_hdr = self.cookie_header();
+        let (mut code, mut body, sc) = http_request_with_cookies(
             &self.host_port,
             "POST",
             path,
             Some(&tok),
+            cookie_hdr.as_deref(),
             Some(json_body),
             Duration::from_secs(12),
         )
         .await?;
+        self.ingest_cookies(sc);
         if code == 401 || code == 403 {
             self.session_token = None;
             let new_tok = self.ensure_token().await?;
-            let retry = http_request(
+            let ch = self.cookie_header();
+            let retry = http_request_with_cookies(
                 &self.host_port,
                 "POST",
                 path,
                 Some(&new_tok),
+                ch.as_deref(),
                 Some(json_body),
                 Duration::from_secs(12),
             )
             .await?;
+            self.ingest_cookies(retry.2);
             code = retry.0;
             body = retry.1;
         }
@@ -697,8 +811,8 @@ impl LiveWorker {
                     self.total_ingested_rows = jobs.saturating_add(errs);
                 }
                 let metrics = StoreMetricsDto {
-                    company_name: "Northwind Wholesale Supply (LIVE QB + URD)".into(),
-                    edition: format!("FOSSBooks {} Live VPN", FOSSBOOKS_VERSION),
+                    company_name: self.company_display_name.clone(),
+                    edition: format!("FOSSBooks {} Live QB + URD", FOSSBOOKS_VERSION),
                     account_count: self
                         .accounts_total
                         .max(self.entity_counts.get("account").copied().unwrap_or(0)),
@@ -1028,18 +1142,59 @@ impl LiveWorker {
             }
             RpcRequest::FetchInvoiceDetail { .. } => Vec::new(),
             RpcRequest::ListSalesOrders(page) => {
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(RpcResponse::SalesOrders(r)) =
+                        call_tcp_rpc(&self.shared_urd_tcp, &self.actor, RpcRequest::ListSalesOrders(page.clone()))
+                    {
+                        return vec![RpcResponse::SalesOrders(r)];
+                    }
+                }
+                let exists = urd_primary_dir()
+                    .map(|p| p.join("company.fbw").exists())
+                    .unwrap_or(false);
+                if exists {
+                    if let Ok(s) = self.ensure_urd_store() {
+                        if let Ok(res) = s.list_sales_orders(page.clone()) {
+                            return vec![RpcResponse::SalesOrders(res)];
+                        }
+                    }
+                }
                 vec![RpcResponse::SalesOrders(PageResponse::paginate(
                     Vec::new(),
                     page,
                 ))]
             }
             RpcRequest::ListPurchaseOrders(page) => {
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(RpcResponse::PurchaseOrders(r)) =
+                        call_tcp_rpc(&self.shared_urd_tcp, &self.actor, RpcRequest::ListPurchaseOrders(page.clone()))
+                    {
+                        return vec![RpcResponse::PurchaseOrders(r)];
+                    }
+                }
+                let exists = urd_primary_dir()
+                    .map(|p| p.join("company.fbw").exists())
+                    .unwrap_or(false);
+                if exists {
+                    if let Ok(s) = self.ensure_urd_store() {
+                        if let Ok(res) = s.list_purchase_orders(page.clone()) {
+                            return vec![RpcResponse::PurchaseOrders(res)];
+                        }
+                    }
+                }
                 vec![RpcResponse::PurchaseOrders(PageResponse::paginate(
                     Vec::new(),
                     page,
                 ))]
             }
             RpcRequest::ListBills(page) => {
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(RpcResponse::Bills(r)) =
+                        call_tcp_rpc(&self.shared_urd_tcp, &self.actor, RpcRequest::ListBills(page.clone()))
+                    {
+                        return vec![RpcResponse::Bills(r)];
+                    }
+                }
                 let exists = urd_primary_dir()
                     .map(|p| p.join("company.fbw").exists())
                     .unwrap_or(false);
@@ -1795,13 +1950,34 @@ impl LiveWorker {
                     Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
                 }
             }
-            RpcRequest::VerifyData => match self
-                .ensure_urd_store()
-                .and_then(|s| s.verify_data_full().map_err(|e| e.to_string()))
-            {
-                Ok(rep) => vec![RpcResponse::VerifyDataReport(rep)],
-                Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
-            },
+            RpcRequest::VerifyData => {
+                let mut urd_rep = self
+                    .ensure_urd_store()
+                    .and_then(|s| s.verify_data_full().map_err(|e| e.to_string()));
+                if !self.qbw_file_path.trim().is_empty()
+                    && std::path::Path::new(self.qbw_file_path.trim()).exists()
+                {
+                    if let Ok((checked, failures)) =
+                        verify_qbw_crc_integrity(std::path::Path::new(self.qbw_file_path.trim()), Some(512))
+                    {
+                        if let Ok(ref mut rep) = urd_rep {
+                            rep.pages_or_entries_checked += checked;
+                            if failures > 0 {
+                                rep.ok = false;
+                                rep.issues.push(format!("{failures} SA17 page CRC-32 failures on '{}'", self.qbw_file_path));
+                            }
+                            rep.summary = format!(
+                                "{} | Live .qbw CRC: {checked} pages checked, {failures} failures",
+                                rep.summary
+                            );
+                        }
+                    }
+                }
+                match urd_rep {
+                    Ok(rep) => vec![RpcResponse::VerifyDataReport(rep)],
+                    Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
+                }
+            }
             RpcRequest::RebuildData => {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("RebuildData")];
@@ -1839,13 +2015,62 @@ impl LiveWorker {
                     Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
                 }
             }
-            RpcRequest::ListCompanyUsers => match self
-                .ensure_urd_store()
-                .and_then(|s| s.list_company_users().map_err(|e| e.to_string()))
-            {
-                Ok(users) => vec![RpcResponse::CompanyUsers(users)],
-                Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
-            },
+            RpcRequest::ListCompanyUsers => {
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(RpcResponse::CompanyUsers(users)) =
+                        call_tcp_rpc(&self.shared_urd_tcp, &self.actor, RpcRequest::ListCompanyUsers)
+                    {
+                        if !users.is_empty() {
+                            return vec![RpcResponse::CompanyUsers(users)];
+                        }
+                    }
+                }
+                let qbw_mapped: Vec<fossbooks_core::CompanyUserAccount> = self
+                    .qbw_users
+                    .iter()
+                    .filter(|u| u.is_hex_qb_user)
+                    .map(|u| fossbooks_core::CompanyUserAccount {
+                        username: u.display_username.clone(),
+                        role: u.role_hint.clone(),
+                        is_active: true,
+                        has_password: u.has_password_hash,
+                        auth_origin: "SA17 ISYSUSER".into(),
+                        created_at: Utc::now(),
+                        last_login_at: None,
+                    })
+                    .collect();
+                if !qbw_mapped.is_empty() {
+                    return vec![RpcResponse::CompanyUsers(qbw_mapped)];
+                }
+                match self
+                    .ensure_urd_store()
+                    .and_then(|s| s.list_company_users().map_err(|e| e.to_string()))
+                {
+                    Ok(users) => vec![RpcResponse::CompanyUsers(users)],
+                    Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
+                }
+            }
+            RpcRequest::AuthenticateUser { username, password } => {
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = call_tcp_rpc(
+                        &self.shared_urd_tcp,
+                        &username,
+                        RpcRequest::AuthenticateUser {
+                            username: username.clone(),
+                            password: password.clone(),
+                        },
+                    ) {
+                        return vec![resp];
+                    }
+                }
+                match self.ensure_urd_store().and_then(|s| {
+                    s.authenticate_user(&username, &password)
+                        .map_err(|e| e.to_string())
+                }) {
+                    Ok(acct) => vec![RpcResponse::AuthenticatedUser(acct)],
+                    Err(e) => vec![RpcResponse::Error { code: 401, message: e }],
+                }
+            }
             RpcRequest::SaveCompanyUser {
                 username,
                 role,
@@ -1924,10 +2149,12 @@ impl LiveWorker {
 async fn get_json_standalone(
     host_port: &str,
     tok: Option<&str>,
+    cookie_hdr: Option<&str>,
     path: &str,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let (code, body) = http_request(host_port, "GET", path, tok, None, timeout).await?;
+    let (code, body, _) =
+        http_request_with_cookies(host_port, "GET", path, tok, cookie_hdr, None, timeout).await?;
     if code != 200 {
         return Err(format!("HTTP {code} GET {path}: {body}"));
     }
@@ -1958,6 +2185,7 @@ fn hydrate_invoice_customer_fields(
 async fn fetch_invoice_detail_async(
     host_port: &str,
     tok: Option<&str>,
+    cookie_hdr: Option<&str>,
     ref_number: &str,
     txn_id: Option<&str>,
     cache_key: &str,
@@ -1968,7 +2196,9 @@ async fn fetch_invoice_detail_async(
     let mut rec_opt: Option<Value> = None;
     if let Some(tid) = txn_id.filter(|s| !s.is_empty()) {
         let path = format!("/api/qb/mirror/invoice?txn={}", url_encode(tid));
-        if let Ok(v) = get_json_standalone(host_port, tok, &path, Duration::from_secs(30)).await {
+        if let Ok(v) =
+            get_json_standalone(host_port, tok, cookie_hdr, &path, Duration::from_secs(30)).await
+        {
             rec_opt = v
                 .get("records")
                 .and_then(|x| x.as_array())
@@ -1978,7 +2208,9 @@ async fn fetch_invoice_detail_async(
     }
     if rec_opt.is_none() {
         let path = format!("/api/qb/mirror/invoice?ref={}", url_encode(ref_number));
-        if let Ok(v) = get_json_standalone(host_port, tok, &path, Duration::from_secs(30)).await {
+        if let Ok(v) =
+            get_json_standalone(host_port, tok, cookie_hdr, &path, Duration::from_secs(30)).await
+        {
             rec_opt = v
                 .get("records")
                 .and_then(|x| x.as_array())
@@ -1998,7 +2230,8 @@ async fn fetch_invoice_detail_async(
     }
 
     let detail_path = format!("/api/orders/detail?ref={}", url_encode(ref_number));
-    match get_json_standalone(host_port, tok, &detail_path, Duration::from_secs(15)).await {
+    match get_json_standalone(host_port, tok, cookie_hdr, &detail_path, Duration::from_secs(15)).await
+    {
         Ok(det) => {
             let mut inv = invoice_from_order_detail(ref_number, &det);
             hydrate_invoice_customer_fields(customers_by_name, &mut inv);
@@ -2116,14 +2349,44 @@ fn parse_host_port(base_url: &str) -> Result<String, String> {
     }
 }
 
-async fn http_request(
+/// Sends a single synchronous length-prefixed RPC frame to a remote `fossbooks-db` TCP endpoint.
+pub fn call_tcp_rpc(addr: &str, actor: &str, payload: RpcRequest) -> Option<RpcResponse> {
+    use std::io::{Read, Write};
+    use std::net::ToSocketAddrs;
+    let sock_addr = addr.trim().to_socket_addrs().ok()?.next()?;
+    let mut stream = std::net::TcpStream::connect_timeout(&sock_addr, Duration::from_secs(3)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let env = fossbooks_proto::RpcEnvelope {
+        request_id: 1,
+        actor: actor.to_string(),
+        session_id: format!("sync-{}", uuid::Uuid::new_v4()),
+        auth: None,
+        payload,
+    };
+    let frame = fossbooks_proto::encode_frame(&env).ok()?;
+    stream.write_all(&frame).ok()?;
+    stream.flush().ok()?;
+    let mut lbuf = [0u8; 4];
+    stream.read_exact(&mut lbuf).ok()?;
+    let len = u32::from_le_bytes(lbuf) as usize;
+    if len == 0 || len > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut rbuf = vec![0u8; len];
+    stream.read_exact(&mut rbuf).ok()?;
+    serde_json::from_slice::<RpcResponse>(&rbuf).ok()
+}
+
+async fn http_request_with_cookies(
     host_port: &str,
     method: &str,
     path: &str,
     session_token: Option<&str>,
+    cookie_hdr: Option<&str>,
     body: Option<&str>,
     timeout_dur: Duration,
-) -> Result<(u16, String), String> {
+) -> Result<(u16, String, Vec<String>), String> {
     let mut stream = tokio::time::timeout(timeout_dur, TcpStream::connect(host_port))
         .await
         .map_err(|_| format!("Connect timeout to {host_port}"))?
@@ -2134,6 +2397,11 @@ async fn http_request(
     );
     if let Some(tok) = session_token {
         req.push_str(&format!("X-Piparr-Session-Token: {tok}\r\n"));
+    }
+    if let Some(ck) = cookie_hdr {
+        if !ck.trim().is_empty() {
+            req.push_str(&format!("Cookie: {ck}\r\n"));
+        }
     }
     if let Some(b) = body {
         req.push_str("Content-Type: application/json\r\n");
@@ -2154,13 +2422,13 @@ async fn http_request(
             .read_to_end(&mut raw)
             .await
             .map_err(|e| format!("Read failed: {e}"))?;
-        parse_http_response(&raw)
+        parse_http_response_with_cookies(&raw)
     })
     .await
     .map_err(|_| format!("HTTP request timeout on {method} {path}"))?
 }
 
-fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
+fn parse_http_response_with_cookies(raw: &[u8]) -> Result<(u16, String, Vec<String>), String> {
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -2173,17 +2441,25 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| format!("Bad HTTP status line: {status_line}"))?;
 
-    let is_chunked = header_str.lines().any(|l| {
+    let mut set_cookies = Vec::new();
+    let mut is_chunked = false;
+    for l in header_str.lines().skip(1) {
         let lower = l.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
+        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            is_chunked = true;
+        } else if lower.starts_with("set-cookie:") {
+            if let Some((_, val)) = l.split_once(':') {
+                set_cookies.push(val.trim().to_string());
+            }
+        }
+    }
     let raw_body = &raw[sep + 4..];
     let body_bytes = if is_chunked {
         decode_chunked(raw_body)
     } else {
         raw_body.to_vec()
     };
-    Ok((code, String::from_utf8_lossy(&body_bytes).into_owned()))
+    Ok((code, String::from_utf8_lossy(&body_bytes).into_owned(), set_cookies))
 }
 
 fn decode_chunked(input: &[u8]) -> Vec<u8> {

@@ -162,6 +162,12 @@ pub struct FormBranding {
     pub ui_sidebar_rgb: [u8; 3],
     pub upstream_feed_url: String,
     pub preserve_branding_on_update: bool,
+
+    // Optional deployment defaults (empty in stock FOSSBooks; populated only in client overlays)
+    pub default_company_file: String,
+    pub default_company_display_name: String,
+    pub default_piparr_url: String,
+    pub default_urd_server: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -410,6 +416,11 @@ impl FormBranding {
             ui_sidebar_rgb: [22, 31, 46],
             upstream_feed_url: DEFAULT_UPSTREAM_FEED_URL.into(),
             preserve_branding_on_update: true,
+
+            default_company_file: String::new(),
+            default_company_display_name: String::new(),
+            default_piparr_url: String::new(),
+            default_urd_server: String::new(),
         }
     }
 

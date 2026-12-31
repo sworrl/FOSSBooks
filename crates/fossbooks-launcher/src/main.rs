@@ -49,6 +49,59 @@ fn load_install_branding(install_dir: &Path) -> Option<fossbooks_print::FormBran
     None
 }
 
+fn sync_launcher_install_dir(launcher_dir: &Path, install_dir: &Path, feed_url: &str) {
+    let exe_args: Vec<String> = std::env::args().collect();
+    if exe_args.iter().any(|a| a == "--install-dir" || a == "--self-test-update" || a == "--version" || a == "-V") {
+        return;
+    }
+    if !install_dir.join("fossbooks.exe").exists() {
+        return;
+    }
+    let state_path = launcher_dir.join("installed.json");
+    let mut val = std::fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    let saved_dir = obj
+        .get("install_dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let needs_dir = saved_dir.trim().is_empty() || !Path::new(saved_dir).join("fossbooks.exe").exists();
+    let saved_feed = obj
+        .get("feed_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let needs_feed = saved_feed.trim().is_empty();
+    if !needs_dir && !needs_feed {
+        return;
+    }
+    if needs_dir {
+        obj.insert(
+            "install_dir".into(),
+            serde_json::Value::String(install_dir.to_string_lossy().into_owned()),
+        );
+    }
+    if needs_feed {
+        obj.insert("feed_url".into(), serde_json::Value::String(feed_url.to_string()));
+    }
+    if !obj.contains_key("channel") {
+        obj.insert("channel".into(), serde_json::Value::String("stable".into()));
+    }
+    if !obj.contains_key("auto_check") {
+        obj.insert("auto_check".into(), serde_json::Value::Bool(true));
+    }
+    if !obj.contains_key("autostart_server") {
+        obj.insert("autostart_server".into(), serde_json::Value::Bool(false));
+    }
+    let _ = std::fs::create_dir_all(launcher_dir);
+    if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+        let _ = std::fs::write(&state_path, pretty);
+    }
+}
+
 fn build_config() -> SuiteConfig {
     let root = fossbooks_local_root();
     let launcher_dir = root.join("Launcher");
@@ -67,6 +120,7 @@ fn build_config() -> SuiteConfig {
         .map(|b| b.upstream_feed_url)
         .filter(|u| !u.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_FEED_URL.to_string());
+    sync_launcher_install_dir(&launcher_dir, &install_dir, &feed_override);
 
     let setup_exe = format!("FOSSBooks-Setup-{FOSSBOOKS_VERSION}-x64.exe");
 
