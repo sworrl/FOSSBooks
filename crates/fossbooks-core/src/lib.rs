@@ -1,4 +1,4 @@
-pub const FOSSBOOKS_VERSION: &str = "27.001.008";
+pub const FOSSBOOKS_VERSION: &str = "27.001.009";
 pub const FOSSBOOKS_BRAND: &str = "FOSSBooks 27";
 
 pub mod collab;

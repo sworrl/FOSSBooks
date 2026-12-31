@@ -1,6 +1,6 @@
 ﻿param(
     [string]$Thumbprint = "1DD591FE302792619448B852E6D30BB4CAB30833",
-    [string]$Version = "27.001.008",
+    [string]$Version = "27.001.009",
     [string]$Channel = "stable",
     [string]$BrandingDir = "",
     [string]$ClientTag = ""
@@ -142,13 +142,11 @@ $assetsMeta = @()
 $componentsMeta = @()
 $shaLines = @()
 
-$setupLeaf = "FOSSBooks-Setup-$Version-x64.exe"
 $compInfo = @{
     "fossbooks.exe" = @{ id = "fossbooks-desktop"; display = "FOSSBooks"; notes = "64-bit desktop accounting & wholesale ERP" }
     "fossbooks-db.exe" = @{ id = "fossbooks-db"; display = "Urðarbrunnr DB"; notes = "Encrypted multi-user database server" }
     "fossbooks-launcher.exe" = @{ id = "fossbooks-launcher"; display = "FOSSLauncher"; notes = "System tray suite updater & launcher" }
     "fossbooks-brand-studio.exe" = @{ id = "fossbooks-brand-studio"; display = "Brand Studio"; notes = "White-label branding SDK, palette sampler & package builder" }
-    $setupLeaf = @{ id = "fossbooks-setup"; display = "FOSSSetup"; notes = "Signed 64-bit Windows installer" }
 }
 
 foreach ($f in @($distSetup, $distApp, $distDb, $distLauncher, $distStudio)) {

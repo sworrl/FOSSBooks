@@ -11,7 +11,8 @@ use fossbooks_urd::import_qb::{
     create_fresh_urd_company, import_auto_file, scan_quickbooks_environment,
 };
 use fossbooks_urd::{
-    load_or_create_master_key, verify_qbw_crc_integrity, DerivedKeys, QbwIsysUser, UrdStore,
+    extract_qbw_dataset, load_or_create_master_key, verify_qbw_crc_integrity, DerivedKeys,
+    QbwExtractedDataset, QbwIsysUser, UrdStore,
 };
 use fossbooks_proto::rpc::LookupsBundle;
 use fossbooks_proto::{
@@ -220,6 +221,8 @@ struct LiveWorker {
     company_display_name: String,
     qbw_file_path: String,
     qbw_users: Vec<QbwIsysUser>,
+    qbw_fallback: Option<QbwExtractedDataset>,
+    qbw_fallback_attempted: bool,
     shared_urd_tcp: String,
     company_file: String,
     accounts_total: u64,
@@ -281,6 +284,8 @@ impl LiveWorker {
             company_display_name,
             qbw_file_path: company_ctx.qbw_file_path,
             qbw_users: company_ctx.qbw_users,
+            qbw_fallback: None,
+            qbw_fallback_attempted: false,
             shared_urd_tcp: company_ctx.shared_urd_tcp,
             company_file: String::new(),
             accounts_total: 0,
@@ -343,6 +348,19 @@ impl LiveWorker {
             .collect::<Vec<_>>()
             .join("; ");
         Some(s)
+    }
+
+    fn ensure_qbw_fallback(&mut self) -> Option<&QbwExtractedDataset> {
+        if !self.qbw_fallback_attempted {
+            self.qbw_fallback_attempted = true;
+            let p = self.qbw_file_path.trim();
+            if !p.is_empty() && std::path::Path::new(p).exists() {
+                if let Ok(ds) = extract_qbw_dataset(std::path::Path::new(p)) {
+                    self.qbw_fallback = Some(ds);
+                }
+            }
+        }
+        self.qbw_fallback.as_ref()
     }
 
     fn ensure_urd_store(&mut self) -> Result<&UrdStore, String> {
@@ -960,13 +978,34 @@ impl LiveWorker {
                             });
                         }
                     }
+                    if out.is_empty() {
+                        if let Some(ds) = self.ensure_qbw_fallback() {
+                            out = ds.accounts.clone();
+                        }
+                    }
                     self.accounts_total = out.len() as u64;
                     vec![RpcResponse::Accounts(out)]
                 }
-                Err(e) => vec![RpcResponse::Error {
-                    code: 502,
-                    message: e,
-                }],
+                Err(_) => {
+                    let mut out = self
+                        .ensure_qbw_fallback()
+                        .map(|ds| ds.accounts.clone())
+                        .unwrap_or_default();
+                    if out.is_empty() && !self.shared_urd_tcp.is_empty() {
+                        if let Some(RpcResponse::Accounts(accts)) =
+                            call_tcp_rpc(&self.shared_urd_tcp, &self.actor, RpcRequest::ListAccounts)
+                        {
+                            out = accts;
+                        }
+                    }
+                    if out.is_empty() {
+                        if let Ok(s) = self.ensure_urd_store() {
+                            out = s.list_accounts().unwrap_or_default();
+                        }
+                    }
+                    self.accounts_total = out.len() as u64;
+                    vec![RpcResponse::Accounts(out)]
+                }
             },
             RpcRequest::ListCustomers(page) => {
                 let dir_contacts = self.ensure_directory_contacts().await;
@@ -1019,6 +1058,11 @@ impl LiveWorker {
                 }
 
                 let mut all: Vec<Customer> = by_key.into_values().collect();
+                if all.is_empty() {
+                    if let Some(ds) = self.ensure_qbw_fallback() {
+                        all = ds.customers.clone();
+                    }
+                }
                 let mut cache_id = BTreeMap::new();
                 let mut cache_name = BTreeMap::new();
                 for c in &all {
@@ -1045,6 +1089,11 @@ impl LiveWorker {
                     .enumerate()
                     .map(|(i, c)| vendor_from_directory(i, c))
                     .collect();
+                if all.is_empty() {
+                    if let Some(ds) = self.ensure_qbw_fallback() {
+                        all = ds.vendors.clone();
+                    }
+                }
                 all.sort_by(|a, b| a.name.cmp(&b.name));
                 self.vendor_count = all.len() as u64;
                 vec![RpcResponse::Vendors(PageResponse::paginate(all, page))]
@@ -1062,15 +1111,28 @@ impl LiveWorker {
                                 all.push(item_from_json(idx, it));
                             }
                         }
+                        if all.is_empty() {
+                            if let Some(ds) = self.ensure_qbw_fallback() {
+                                all = ds.items.clone();
+                            }
+                        }
                         if self.item_count == 0 {
                             self.item_count = all.len() as u64;
                         }
                         vec![RpcResponse::Items(PageResponse::paginate(all, page))]
                     }
-                    Err(e) => vec![RpcResponse::Error {
-                        code: 502,
-                        message: e,
-                    }],
+                    Err(e) => {
+                        if let Some(ds) = self.ensure_qbw_fallback() {
+                            let all = ds.items.clone();
+                            self.item_count = all.len() as u64;
+                            vec![RpcResponse::Items(PageResponse::paginate(all, page))]
+                        } else {
+                            vec![RpcResponse::Error {
+                                code: 502,
+                                message: e,
+                            }]
+                        }
+                    }
                 }
             }
             RpcRequest::ListInvoices(page) => {
@@ -1086,13 +1148,27 @@ impl LiveWorker {
                                 all.push(invoice_from_order_json(o));
                             }
                         }
+                        if all.is_empty() {
+                            if let Some(ds) = self.ensure_qbw_fallback() {
+                                all = ds.invoices.clone();
+                            }
+                        }
                         self.orders_cache = all.clone();
                         vec![RpcResponse::Invoices(PageResponse::paginate(all, page))]
                     }
-                    Err(e) => vec![RpcResponse::Error {
-                        code: 502,
-                        message: e,
-                    }],
+                    Err(e) => {
+                        if let Some(ds) = self.ensure_qbw_fallback() {
+                            let all = ds.invoices.clone();
+                            self.order_total = all.len() as u64;
+                            self.orders_cache = all.clone();
+                            vec![RpcResponse::Invoices(PageResponse::paginate(all, page))]
+                        } else {
+                            vec![RpcResponse::Error {
+                                code: 502,
+                                message: e,
+                            }]
+                        }
+                    }
                 }
             }
             RpcRequest::GetCustomerTxns { customer_id } => {

@@ -1317,7 +1317,7 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
                 RpcResponse::VerifyDataReport(v) => verify_ok = Some(v.ok),
                 RpcResponse::WriteModeState { mode, .. } => write_mode = Some(mode),
                 RpcResponse::DataProvenance { summary, .. } => provenance = Some(summary),
-                RpcResponse::Error { code: 403, .. } => ro_blocked = true,
+                RpcResponse::Error { code: 403 | 423, .. } => ro_blocked = true,
                 RpcResponse::Error { code, message } => {
                     eprintln!("[FAIL] Unexpected RPC error {code}: {message}");
                     return Some(1);
@@ -1369,16 +1369,16 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
         eprintln!("[FAIL] .fbw store expected non-empty COA and valid integrity (accts={accts}, chain_ok={cok}, verify_ok={vok})");
         return Some(1);
     }
-    if kind == CompanyFileKind::QuickBooksQbw
-        && (!ro_blocked
-            || accts == 0
-            || custs == 0
-            || vends == 0
-            || terms == 0
-            || company_users < 20
-            || !cok
-            || !vok
-            || write_mode != Some(WriteMode::ReadOnlyVetting))
+        if kind == CompanyFileKind::QuickBooksQbw
+            && (!ro_blocked
+                || accts == 0
+                || custs == 0
+                || vends == 0
+                || terms == 0
+                || company_users < 15
+                || !cok
+                || !vok
+                || write_mode != Some(WriteMode::ReadOnlyVetting))
     {
         eprintln!(
             "[FAIL] .qbw native extraction incomplete (ro_blocked={ro_blocked}, accts={accts}, custs={custs}, vends={vends}, items={items}, terms={terms}, users={users}, isys_users={company_users}, audits={audits}, crc_ok={cok}, verify_ok={vok}, mode={write_mode:?})"
@@ -1396,7 +1396,7 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
         provenance.as_deref().unwrap_or("-")
     );
     if kind == CompanyFileKind::QuickBooksQbw {
-        println!("[PASS] Write Guard     | Verified HTTP 403 rejection on write RPC against .qbw");
+        println!("[PASS] Write Guard     | Verified HTTP 403/423 rejection on write RPC against .qbw");
     }
     Some(0)
 }

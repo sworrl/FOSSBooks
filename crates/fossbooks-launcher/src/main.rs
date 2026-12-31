@@ -122,8 +122,6 @@ fn build_config() -> SuiteConfig {
         .unwrap_or_else(|| DEFAULT_FEED_URL.to_string());
     sync_launcher_install_dir(&launcher_dir, &install_dir, &feed_override);
 
-    let setup_exe = format!("FOSSBooks-Setup-{FOSSBOOKS_VERSION}-x64.exe");
-
     SuiteConfig {
         suite_name: "FOSSBooks".into(),
         suite_tagline: "ACCOUNTING APP SUITE".into(),
@@ -200,13 +198,13 @@ fn build_config() -> SuiteConfig {
                 prefix: "FOSS".into(),
                 suffix: "Setup".into(),
                 accent: "#a78bfa".into(),
-                exe_name: Some(setup_exe),
+                exe_name: None,
                 linux_exe_name: None,
-                kind: CardKind::Executable,
+                kind: CardKind::Link,
                 subtitle: "Self-contained 64-bit Windows installer".into(),
-                description: "Installs Desktop, Database Server, shortcuts, and file associations cleanly.".into(),
-                action_label: Some("RUN SETUP".into()),
-                url: None,
+                description: "Downloads signed setup packages and offline bundles from GitHub Releases.".into(),
+                action_label: Some("RELEASES".into()),
+                url: Some("https://github.com/sworrl/FOSSBooks/releases/latest".into()),
                 args: vec![],
                 badge_text: None,
                 icon_bytes: Some(ICON_SETUP_PNG.to_vec()),
