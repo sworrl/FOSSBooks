@@ -31,10 +31,19 @@ impl Money {
         } else {
             (false, s.as_str())
         };
+        if rest.is_empty() {
+            return Err(CoreError::InvalidMoney(input.to_string()));
+        }
         let mut parts = rest.split('.');
         let whole_str = parts.next().unwrap_or("");
         let frac_str = parts.next();
         if parts.next().is_some() {
+            return Err(CoreError::InvalidMoney(input.to_string()));
+        }
+        if whole_str.is_empty() && frac_str.unwrap_or("").is_empty() {
+            return Err(CoreError::InvalidMoney(input.to_string()));
+        }
+        if !whole_str.bytes().all(|b| b.is_ascii_digit()) {
             return Err(CoreError::InvalidMoney(input.to_string()));
         }
         let whole: i64 = if whole_str.is_empty() {
@@ -46,29 +55,23 @@ impl Money {
         };
         let frac: i64 = match frac_str {
             None | Some("") => 0,
-            Some(f) if f.len() == 1 => {
-                let d: i64 = f
-                    .parse()
-                    .map_err(|_| CoreError::InvalidMoney(input.to_string()))?;
-                d * 10
-            }
-            Some(f) if f.len() == 2 => f
-                .parse()
-                .map_err(|_| CoreError::InvalidMoney(input.to_string()))?,
             Some(f) => {
-                // Round half-up on 3rd decimal digit
-                let two = &f[..2];
-                let mut val: i64 = two
-                    .parse()
-                    .map_err(|_| CoreError::InvalidMoney(input.to_string()))?;
-                let third = f.as_bytes()[2];
-                if !third.is_ascii_digit() {
+                if !f.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(CoreError::InvalidMoney(input.to_string()));
                 }
-                if third >= b'5' {
-                    val += 1;
+                let fb = f.as_bytes();
+                match fb.len() {
+                    1 => ((fb[0] - b'0') as i64) * 10,
+                    2 => ((fb[0] - b'0') as i64) * 10 + ((fb[1] - b'0') as i64),
+                    _ => {
+                        // Round half-up on 3rd decimal digit
+                        let mut val = ((fb[0] - b'0') as i64) * 10 + ((fb[1] - b'0') as i64);
+                        if fb[2] >= b'5' {
+                            val += 1;
+                        }
+                        val
+                    }
                 }
-                val
             }
         };
         let total = whole
@@ -171,8 +174,13 @@ mod tests {
     fn money_parse_and_format() {
         assert_eq!(Money::from_str_dollars("$1,234.56").unwrap(), Money(123_456));
         assert_eq!(Money::from_str_dollars("-42.5").unwrap(), Money(-4_250));
+        assert_eq!(Money::from_str_dollars("12.345").unwrap(), Money(1_235));
         assert_eq!(Money(123_456).to_string(), "$1,234.56");
         assert_eq!(Money(-4_250).to_string(), "-$42.50");
+        // Reject malformed/non-ASCII inputs cleanly without panicking
+        for bad in ["10.€", "10.1é", "--5", "12.-5", "12.+5", "12.345abc", ".", "-", "+"] {
+            assert!(Money::from_str_dollars(bad).is_err(), "expected Err for {bad:?}");
+        }
     }
 
     #[test]

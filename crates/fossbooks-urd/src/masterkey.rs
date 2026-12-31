@@ -5,18 +5,19 @@ use std::path::Path;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
-const SEALED_FILE_NAME: &str = "urdarbrunnr.master.sealed";
+pub const SEALED_FILE_NAME: &str = "urdarbrunnr.master.sealed";
 
 /// Loads or creates a 32-byte machine-sealed master key under `key_dir`.
 /// On Windows: DPAPI (`CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN`)
-/// locked to `D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)` with read-back verification before rename.
+/// locked to `D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)` with read-back verification before atomic publish.
 pub fn load_or_create_master_key(key_dir: &Path) -> Result<[u8; 32], UrdError> {
     fs::create_dir_all(key_dir)?;
     let path = key_dir.join(SEALED_FILE_NAME);
     if path.exists() {
         let blob = fs::read(&path)?;
-        let raw = unseal_bytes(&blob)?;
+        let mut raw = unseal_bytes(&blob)?;
         if raw.len() != 32 {
+            raw.zeroize();
             return Err(UrdError::MasterKey(format!(
                 "expected 32-byte master key, got {}",
                 raw.len()
@@ -24,15 +25,26 @@ pub fn load_or_create_master_key(key_dir: &Path) -> Result<[u8; 32], UrdError> {
         }
         let mut out = [0u8; 32];
         out.copy_from_slice(&raw);
+        raw.zeroize();
         return Ok(out);
     }
 
     let mut key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key);
     let sealed = seal_bytes(&key)?;
-    let tmp = key_dir.join(format!("{SEALED_FILE_NAME}.tmp"));
-    let _ = fs::remove_file(&tmp);
-    fs::write(&tmp, &sealed)?;
+    let tmp = key_dir.join(format!(
+        "{SEALED_FILE_NAME}.{}.tmp",
+        uuid::Uuid::new_v4()
+    ));
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(&sealed)?;
+        f.sync_all()?;
+    }
     lock_down_file(&tmp)?;
 
     let back = fs::read(&tmp)?;
@@ -46,8 +58,31 @@ pub fn load_or_create_master_key(key_dir: &Path) -> Result<[u8; 32], UrdError> {
             "sealed master key did not read back identical".into(),
         ));
     }
-    fs::rename(&tmp, &path)?;
-    Ok(key)
+    // Race-safe publish: never overwrite a master key created concurrently by another process.
+    match fs::hard_link(&tmp, &path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            Ok(key)
+        }
+        Err(_) if path.exists() => {
+            let _ = fs::remove_file(&tmp);
+            key.zeroize();
+            let blob = fs::read(&path)?;
+            let mut raw = unseal_bytes(&blob)?;
+            if raw.len() != 32 {
+                raw.zeroize();
+                return Err(UrdError::MasterKey("concurrent master key invalid length".into()));
+            }
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&raw);
+            raw.zeroize();
+            Ok(out)
+        }
+        Err(_) => {
+            fs::rename(&tmp, &path)?;
+            Ok(key)
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -155,11 +190,15 @@ fn dpapi_call(input: &[u8], protect: bool) -> Result<Vec<u8>, UrdError> {
             std::io::Error::last_os_error()
         )));
     }
-    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
-    let out = slice.to_vec();
-    unsafe {
+    let out = unsafe {
+        let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
+        let copy = slice.to_vec();
+        if !protect {
+            slice.zeroize();
+        }
         LocalFree(out_blob.pbData as HLOCAL);
-    }
+        copy
+    };
     Ok(out)
 }
 

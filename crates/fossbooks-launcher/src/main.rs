@@ -24,25 +24,14 @@ fn fossbooks_local_root() -> PathBuf {
 }
 
 fn load_install_branding(install_dir: &Path) -> Option<fossbooks_print::FormBranding> {
+    let (branding, found_dir) =
+        fossbooks_print::FormBranding::discover_active(None, "FOSSBooks 27");
+    if found_dir.is_some() {
+        return Some(branding);
+    }
     let local_brand = install_dir.join("branding");
     if local_brand.join("branding.json").exists() {
         if let Ok(b) = fossbooks_print::FormBranding::load_from_dir(&local_brand) {
-            return Some(b);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sib = dir.join("branding");
-            if sib.join("branding.json").exists() {
-                if let Ok(b) = fossbooks_print::FormBranding::load_from_dir(&sib) {
-                    return Some(b);
-                }
-            }
-        }
-    }
-    let user_dir = fossbooks_print::FormBranding::default_user_branding_dir();
-    if user_dir.join("branding.json").exists() {
-        if let Ok(b) = fossbooks_print::FormBranding::load_from_dir(&user_dir) {
             return Some(b);
         }
     }
@@ -98,7 +87,13 @@ fn sync_launcher_install_dir(launcher_dir: &Path, install_dir: &Path, feed_url: 
     }
     let _ = std::fs::create_dir_all(launcher_dir);
     if let Ok(pretty) = serde_json::to_string_pretty(&val) {
-        let _ = std::fs::write(&state_path, pretty);
+        let tmp = state_path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &pretty).is_ok() {
+            if std::fs::rename(&tmp, &state_path).is_err() {
+                let _ = std::fs::write(&state_path, &pretty);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
     }
 }
 

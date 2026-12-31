@@ -2,19 +2,88 @@ use crate::ir::{DrawOp, PrintDoc, TextAlign};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+fn win1252_byte(ch: char) -> Option<u8> {
+    let cp = ch as u32;
+    if (0x20..=0x7E).contains(&cp) || (0xA0..=0xFF).contains(&cp) {
+        return Some(cp as u8);
+    }
+    match ch {
+        '€' => Some(0x80),
+        '‚' => Some(0x82),
+        'ƒ' => Some(0x83),
+        '„' => Some(0x84),
+        '…' => Some(0x85),
+        '†' => Some(0x86),
+        '‡' => Some(0x87),
+        'ˆ' => Some(0x88),
+        '‰' => Some(0x89),
+        'Š' => Some(0x8A),
+        '‹' => Some(0x8B),
+        'Œ' => Some(0x8C),
+        'Ž' => Some(0x8E),
+        '‘' => Some(0x91),
+        '’' => Some(0x92),
+        '“' => Some(0x93),
+        '”' => Some(0x94),
+        '•' => Some(0x95),
+        '–' => Some(0x96),
+        '—' => Some(0x97),
+        '˜' => Some(0x98),
+        '™' => Some(0x99),
+        'š' => Some(0x9A),
+        '›' => Some(0x9B),
+        'œ' => Some(0x9C),
+        'ž' => Some(0x9E),
+        'Ÿ' => Some(0x9F),
+        _ => None,
+    }
+}
+
 fn pdf_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
         match ch {
             '(' => out.push_str("\\("),
             ')' => out.push_str("\\)"),
             '\\' => out.push_str("\\\\"),
             c if (c as u32) >= 32 && (c as u32) <= 126 => out.push(c),
-            '—' | '–' => out.push('-'),
-            _ => out.push(' '),
+            c => {
+                if let Some(b) = win1252_byte(c) {
+                    let _ = write!(out, "\\{:03o}", b);
+                } else {
+                    out.push('?');
+                }
+            }
         }
     }
     out
+}
+
+/// Accurate Helvetica / Helvetica-Bold width estimator (in em units) so right/center aligned
+/// titles and currency amounts do not clip past the 612pt page edge.
+fn helvetica_text_width_pt(text: &str, size_pt: f32, bold: bool) -> f32 {
+    let mut em = 0.0_f32;
+    for ch in text.chars() {
+        let w = match ch {
+            ' ' | 'i' | 'l' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 0.28,
+            'I' | 'j' | 't' | 'f' | 'r' | '(' | ')' | '[' | ']' | '-' | '/' => 0.34,
+            'a'..='z' => match ch {
+                'm' | 'w' => 0.83,
+                _ => 0.54,
+            },
+            '0'..='9' | '$' | '+' | '=' | '#' | '*' => 0.56,
+            'A'..='Z' => match ch {
+                'M' | 'W' => 0.88,
+                'Q' | 'O' | 'G' | 'D' | 'H' | 'N' | 'U' => 0.74,
+                'J' | 'L' | 'F' | 'T' | 'E' | 'Z' => 0.60,
+                _ => 0.69,
+            },
+            '%' | '@' | '&' => 0.85,
+            _ => 0.56,
+        };
+        em += if bold { w * 1.07 } else { w };
+    }
+    em * size_pt
 }
 
 fn rgb_norm(rgb: [u8; 3]) -> (f32, f32, f32) {
@@ -44,11 +113,11 @@ fn rgba_to_white_rgb24(rgba: &[u8]) -> Vec<u8> {
 /// Renders a multi-page `PrintDoc` into pure-Rust vector PDF 1.4 bytes (including embedded Image XObjects).
 pub fn render_pdf(doc: &PrintDoc) -> Vec<u8> {
     let mut objs: Vec<Vec<u8>> = Vec::new();
-    // 1: Catalog, 2: Pages, 3: Font Helvetica, 4: Font Helvetica-Bold
+    // 1: Catalog, 2: Pages, 3: Font Helvetica (WinAnsi), 4: Font Helvetica-Bold (WinAnsi)
     objs.push(Vec::new());
     objs.push(Vec::new());
-    objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
-    objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_vec());
+    objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec());
+    objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>".to_vec());
 
     // Pre-emit unique Image XObjects across all pages
     let mut xobj_by_key: HashMap<u64, (String, usize)> = HashMap::new();
@@ -138,7 +207,7 @@ pub fn render_pdf(doc: &PrintDoc) -> Vec<u8> {
                     text,
                 } => {
                     let (r, g, b) = rgb_norm(*rgb);
-                    let approx_w = (text.chars().count() as f32) * (*size_pt) * 0.49;
+                    let approx_w = helvetica_text_width_pt(text, *size_pt, *bold);
                     let tx = match align {
                         TextAlign::Left => *x,
                         TextAlign::Center => (*x - approx_w * 0.5).max(8.0),

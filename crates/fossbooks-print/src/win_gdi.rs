@@ -67,7 +67,11 @@ pub fn save_and_open_pdf(doc: &PrintDoc, out_path: Option<&Path>) -> Result<Path
                 .collect();
             let dir = std::env::temp_dir().join("fossbooks_print");
             fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            dir.join(format!("{safe_name}.pdf"))
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            dir.join(format!("{safe_name}_{ts}.pdf"))
         }
     };
     if let Some(p) = path.parent() {
@@ -78,12 +82,34 @@ pub fn save_and_open_pdf(doc: &PrintDoc, out_path: Option<&Path>) -> Result<Path
     if out_path.is_none() {
         #[cfg(windows)]
         {
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", &path.to_string_lossy()])
-                .spawn();
+            open_shell_path_win32(&path);
         }
     }
     Ok(path)
+}
+
+#[cfg(windows)]
+fn open_shell_path_win32(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let file_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -111,8 +137,12 @@ pub fn print_doc_win32(doc: &PrintDoc, printer_name: &str, copies: u16) -> Resul
 
     let dpi_x = unsafe { GetDeviceCaps(hdc, LOGPIXELSX as i32) }.max(72) as f32;
     let dpi_y = unsafe { GetDeviceCaps(hdc, LOGPIXELSY as i32) }.max(72) as f32;
+    let off_x = unsafe { GetDeviceCaps(hdc, PHYSICALOFFSETX as i32) }.max(0);
+    let off_y = unsafe { GetDeviceCaps(hdc, PHYSICALOFFSETY as i32) }.max(0);
     let sx = dpi_x / 72.0;
     let sy = dpi_y / 72.0;
+    let px_x = |pt: f32| (pt * sx).round() as i32 - off_x;
+    let px_y = |pt: f32| (pt * sy).round() as i32 - off_y;
 
     let w_title = wide(&doc.title);
     let di = DOCINFOW {
@@ -147,10 +177,10 @@ pub fn print_doc_win32(doc: &PrintDoc, printer_name: &str, copies: u16) -> Resul
                 match op {
                     DrawOp::FillRect { x, y, w, h, rgb } => {
                         let rc = windows_sys::Win32::Foundation::RECT {
-                            left: (*x * sx).round() as i32,
-                            top: (*y * sy).round() as i32,
-                            right: ((*x + *w) * sx).round() as i32,
-                            bottom: ((*y + *h) * sy).round() as i32,
+                            left: px_x(*x),
+                            top: px_y(*y),
+                            right: px_x(*x + *w),
+                            bottom: px_y(*y + *h),
                         };
                         let brush = unsafe { CreateSolidBrush(colorref(*rgb)) };
                         unsafe {
@@ -167,10 +197,10 @@ pub fn print_doc_win32(doc: &PrintDoc, printer_name: &str, copies: u16) -> Resul
                         unsafe {
                             Rectangle(
                                 hdc,
-                                (*x * sx).round() as i32,
-                                (*y * sy).round() as i32,
-                                ((*x + *w) * sx).round() as i32,
-                                ((*y + *h) * sy).round() as i32,
+                                px_x(*x),
+                                px_y(*y),
+                                px_x(*x + *w),
+                                px_y(*y + *h),
                             );
                             SelectObject(hdc, old_brush);
                             SelectObject(hdc, old_pen);
@@ -182,8 +212,8 @@ pub fn print_doc_win32(doc: &PrintDoc, printer_name: &str, copies: u16) -> Resul
                         let pen = unsafe { CreatePen(PS_SOLID as i32, pw, colorref(*rgb)) };
                         let old_pen = unsafe { SelectObject(hdc, pen) };
                         unsafe {
-                            MoveToEx(hdc, (*x1 * sx).round() as i32, (*y1 * sy).round() as i32, ptr::null_mut());
-                            LineTo(hdc, (*x2 * sx).round() as i32, (*y2 * sy).round() as i32);
+                            MoveToEx(hdc, px_x(*x1), px_y(*y1), ptr::null_mut());
+                            LineTo(hdc, px_x(*x2), px_y(*y2));
                             SelectObject(hdc, old_pen);
                             DeleteObject(pen);
                         }
@@ -216,8 +246,8 @@ pub fn print_doc_win32(doc: &PrintDoc, printer_name: &str, copies: u16) -> Resul
                         unsafe {
                             TextOutW(
                                 hdc,
-                                (*x * sx).round() as i32,
-                                (*y * sy).round() as i32,
+                                px_x(*x),
+                                px_y(*y),
                                 utf16.as_ptr(),
                                 utf16.len() as i32,
                             );
@@ -235,9 +265,12 @@ pub fn print_doc_win32(doc: &PrintDoc, printer_name: &str, copies: u16) -> Resul
                         rgba,
                         ..
                     } => {
-                        if *width_px > 0 && *height_px > 0 {
-                            let mut bgra = Vec::with_capacity(rgba.len());
-                            for px in rgba.chunks_exact(4) {
+                        let expected_bytes = (*width_px as usize)
+                            .saturating_mul(*height_px as usize)
+                            .saturating_mul(4);
+                        if *width_px > 0 && *height_px > 0 && rgba.len() >= expected_bytes {
+                            let mut bgra = Vec::with_capacity(expected_bytes);
+                            for px in rgba[..expected_bytes].chunks_exact(4) {
                                 let a = px[3] as u16;
                                 let inv = 255 - a;
                                 let r = ((px[0] as u16 * a + 255 * inv) / 255) as u8;
@@ -271,10 +304,11 @@ pub fn print_doc_win32(doc: &PrintDoc, printer_name: &str, copies: u16) -> Resul
                             };
                             unsafe {
                                 SetStretchBltMode(hdc, HALFTONE as i32);
+                                SetBrushOrgEx(hdc, 0, 0, ptr::null_mut());
                                 StretchDIBits(
                                     hdc,
-                                    (*x * sx).round() as i32,
-                                    (*y * sy).round() as i32,
+                                    px_x(*x),
+                                    px_y(*y),
                                     (*w * sx).round() as i32,
                                     (*h * sy).round() as i32,
                                     0,

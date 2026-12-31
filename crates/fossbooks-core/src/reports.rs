@@ -1,5 +1,6 @@
 use crate::entities::{
-    Account, AccountType, Bill, Customer, Invoice, Item, PurchaseOrder, SalesOrder, Vendor,
+    Account, AccountType, Bill, Customer, Invoice, Item, ItemKind, PurchaseOrder, SalesOrder,
+    Vendor,
 };
 use crate::money::Money;
 use chrono::NaiveDate;
@@ -474,14 +475,14 @@ fn build_trial_balance(kind: ReportKind, subtitle: String, input: &ReportInput<'
     for a in accts {
         let c = a.balance.cents();
         let (dr, cr) = if a.account_type.is_debit_normal() {
-            if c >= 0 { (c, 0) } else { (0, -c) }
+            if c >= 0 { (c, 0) } else { (0, c.saturating_neg()) }
         } else if c >= 0 {
             (0, c)
         } else {
-            (-c, 0)
+            (c.saturating_neg(), 0)
         };
-        tot_dr += dr;
-        tot_cr += cr;
+        tot_dr = tot_dr.saturating_add(dr);
+        tot_cr = tot_cr.saturating_add(cr);
         rows.push(ReportRow::data(vec![
             acct_label(a),
             a.account_type.label().into(),
@@ -491,7 +492,11 @@ fn build_trial_balance(kind: ReportKind, subtitle: String, input: &ReportInput<'
     }
     rows.push(ReportRow::total(vec![
         "TOTAL".into(),
-        if tot_dr == tot_cr { "Balanced".into() } else { format!("Diff {}", Money(tot_dr - tot_cr)) },
+        if tot_dr == tot_cr {
+            "Balanced".into()
+        } else {
+            format!("Diff {}", Money(tot_dr.saturating_sub(tot_cr)))
+        },
         Money(tot_dr).to_string(),
         Money(tot_cr).to_string(),
     ]));
@@ -552,18 +557,26 @@ fn build_ar_aging(kind: ReportKind, subtitle: String, input: &ReportInput<'_>) -
     ];
     let mut by_cust: BTreeMap<String, [i64; 5]> = BTreeMap::new();
     for inv in input.invoices {
-        if inv.balance_remaining.cents() <= 0 {
+        if inv.header.txn_date > input.as_of || inv.balance_remaining.cents() == 0 {
             continue;
         }
         let b = bucket_days(input.as_of, inv.header.due_date, inv.header.txn_date);
         let arr = by_cust.entry(inv.header.entity_name.clone()).or_insert([0; 5]);
-        arr[b] += inv.balance_remaining.cents();
+        arr[b] = arr[b].saturating_add(inv.balance_remaining.cents());
     }
-    // Include customers carrying an AR balance whose individual open invoices were outside loaded window
+    // Reconcile any customer AR balance (including credits or invoices outside loaded window)
     for c in input.customers {
-        if c.balance.cents() > 0 && !by_cust.contains_key(&c.name) {
+        if c.balance.cents() == 0 {
+            continue;
+        }
+        let loaded_sum: i64 = by_cust
+            .get(&c.name)
+            .map(|a| a.iter().copied().fold(0i64, i64::saturating_add))
+            .unwrap_or(0);
+        let delta = c.balance.cents().saturating_sub(loaded_sum);
+        if delta != 0 {
             let arr = by_cust.entry(c.name.clone()).or_insert([0; 5]);
-            arr[0] = c.balance.cents();
+            arr[0] = arr[0].saturating_add(delta);
         }
     }
 
@@ -620,17 +633,13 @@ fn build_open_invoices(kind: ReportKind, subtitle: String, input: &ReportInput<'
     let mut open: Vec<&Invoice> = input
         .invoices
         .iter()
-        .filter(|i| i.balance_remaining.cents() > 0 || !i.header.is_closed)
+        .filter(|i| i.header.txn_date <= input.as_of && i.balance_remaining.cents() != 0)
         .collect();
     open.sort_by(|a, b| a.header.entity_name.cmp(&b.header.entity_name).then(b.header.txn_date.cmp(&a.header.txn_date)));
 
     for inv in &open {
-        let bal = if inv.balance_remaining.cents() > 0 {
-            inv.balance_remaining
-        } else {
-            inv.total
-        };
-        sum += bal.cents();
+        let bal = inv.balance_remaining;
+        sum = sum.saturating_add(bal.cents());
         let due = inv.header.due_date.unwrap_or(inv.header.txn_date);
         let aging = (input.as_of - due).num_days().max(0);
         rows.push(ReportRow::data_drill(
@@ -672,9 +681,17 @@ fn build_sales_by_customer(kind: ReportKind, subtitle: String, input: &ReportInp
     ];
     let mut map: BTreeMap<String, (usize, i64)> = BTreeMap::new();
     for inv in input.invoices {
+        if inv.header.txn_date > input.as_of {
+            continue;
+        }
         let e = map.entry(inv.header.entity_name.clone()).or_insert((0, 0));
         e.0 += 1;
-        e.1 += inv.total.cents();
+        let sales_cents = if inv.subtotal.cents() != 0 || inv.tax_amount.cents() != 0 {
+            inv.subtotal.cents()
+        } else {
+            inv.total.cents()
+        };
+        e.1 = e.1.saturating_add(sales_cents);
     }
     let mut entries: Vec<(String, usize, i64)> = map.into_iter().map(|(k, (n, s))| (k, n, s)).collect();
     entries.sort_by(|a, b| b.2.cmp(&a.2));
@@ -755,17 +772,25 @@ fn build_ap_aging(kind: ReportKind, subtitle: String, input: &ReportInput<'_>) -
     ];
     let mut by_vend: BTreeMap<String, [i64; 5]> = BTreeMap::new();
     for b in input.bills {
-        if b.balance_remaining.cents() <= 0 {
+        if b.header.txn_date > input.as_of || b.balance_remaining.cents() == 0 {
             continue;
         }
         let bucket = bucket_days(input.as_of, b.header.due_date, b.header.txn_date);
         let arr = by_vend.entry(b.header.entity_name.clone()).or_insert([0; 5]);
-        arr[bucket] += b.balance_remaining.cents();
+        arr[bucket] = arr[bucket].saturating_add(b.balance_remaining.cents());
     }
     for v in input.vendors {
-        if v.balance.cents() > 0 && !by_vend.contains_key(&v.name) {
+        if v.balance.cents() == 0 {
+            continue;
+        }
+        let loaded_sum: i64 = by_vend
+            .get(&v.name)
+            .map(|a| a.iter().copied().fold(0i64, i64::saturating_add))
+            .unwrap_or(0);
+        let delta = v.balance.cents().saturating_sub(loaded_sum);
+        if delta != 0 {
             let arr = by_vend.entry(v.name.clone()).or_insert([0; 5]);
-            arr[0] = v.balance.cents();
+            arr[0] = arr[0].saturating_add(delta);
         }
     }
     let mut rows = Vec::new();
@@ -947,13 +972,18 @@ fn build_inv_valuation(kind: ReportKind, subtitle: String, input: &ReportInput<'
     let mut tot_asset = 0i64;
     let mut tot_retail = 0i64;
     for it in input.items {
+        if !it.is_active
+            || !matches!(it.kind, ItemKind::Inventory | ItemKind::InventoryAssembly)
+        {
+            continue;
+        }
         if it.qty_on_hand_millis == 0 && it.purchase_cost.cents() == 0 {
             continue;
         }
         let asset_val = it.purchase_cost.mul_qty_millis(it.qty_on_hand_millis).unwrap_or(Money::ZERO);
         let retail_val = it.sales_price.mul_qty_millis(it.qty_on_hand_millis).unwrap_or(Money::ZERO);
-        tot_asset += asset_val.cents();
-        tot_retail += retail_val.cents();
+        tot_asset = tot_asset.saturating_add(asset_val.cents());
+        tot_retail = tot_retail.saturating_add(retail_val.cents());
         rows.push(ReportRow::data(vec![
             it.name.clone(),
             it.uom.clone(),
@@ -964,8 +994,9 @@ fn build_inv_valuation(kind: ReportKind, subtitle: String, input: &ReportInput<'
             retail_val.to_string(),
         ]));
     }
+    let item_rows_count = rows.len();
     rows.push(ReportRow::total(vec![
-        format!("TOTAL ({} items)", input.items.len()),
+        format!("TOTAL ({item_rows_count} items)"),
         String::new(),
         String::new(),
         String::new(),
@@ -997,8 +1028,13 @@ fn build_inv_reorder(kind: ReportKind, subtitle: String, input: &ReportInput<'_>
     let mut rows = Vec::new();
     let mut need_count = 0usize;
     for it in input.items {
+        if !it.is_active
+            || !matches!(it.kind, ItemKind::Inventory | ItemKind::InventoryAssembly)
+        {
+            continue;
+        }
         let avail = it.qty_on_hand_millis - it.qty_on_sales_order_millis + it.qty_on_po_millis;
-        if avail <= it.reorder_point_millis && (it.reorder_point_millis > 0 || it.qty_on_hand_millis <= 0) {
+        if avail <= it.reorder_point_millis && (it.reorder_point_millis > 0 || avail < 0) {
             need_count += 1;
             let suggest = (it.reorder_point_millis - avail).max(1000);
             rows.push(ReportRow::data(vec![
@@ -1105,5 +1141,23 @@ mod tests {
         let tb = generate_report(ReportKind::TrialBalance, &input);
         let last = tb.rows.last().unwrap();
         assert_eq!(last.cells[0], "TOTAL");
+        assert_eq!(last.cells[1], "Balanced");
+
+        // Paid-in-full invoice with is_closed == false must NOT appear in Open Invoices
+        let mut paid_invs = ds.invoices.clone();
+        paid_invs[0].balance_remaining = Money::ZERO;
+        paid_invs[0].header.is_closed = false;
+        let open_inp = ReportInput {
+            invoices: &paid_invs,
+            ..input
+        };
+        let open_tbl = generate_report(ReportKind::OpenInvoices, &open_inp);
+        assert!(
+            !open_tbl
+                .rows
+                .iter()
+                .any(|r| r.drill_ref.as_deref() == Some(paid_invs[0].header.ref_number.as_str())),
+            "paid invoice with is_closed=false must be excluded from Open Invoices"
+        );
     }
 }

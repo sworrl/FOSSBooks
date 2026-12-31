@@ -78,7 +78,7 @@ impl ClientTransportKind {
             Self::UnixSocket => "Unix Socket",
             Self::LanTcp => "LAN TCP",
             Self::WebHttp => "Web UI (HTTP)",
-            Self::PiparrLiveVpn => "Live JB VPN (Piparr URD + QB)",
+            Self::PiparrLiveVpn => "Live QB + URD Mirror",
             Self::LocalDemo => "Standalone Demo",
         }
     }
@@ -361,8 +361,17 @@ pub enum RpcResponse {
     Error { code: u16, message: String },
 }
 
+pub const MAX_RPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn encode_frame<T: Serialize>(val: &T) -> Result<Vec<u8>, serde_json::Error> {
     let body = serde_json::to_vec(val)?;
+    if body.len() > MAX_RPC_FRAME_BYTES {
+        return Err(serde::ser::Error::custom(format!(
+            "RPC frame size {} exceeds limit {}",
+            body.len(),
+            MAX_RPC_FRAME_BYTES
+        )));
+    }
     let len = body.len() as u32;
     let mut out = Vec::with_capacity(4 + body.len());
     out.extend_from_slice(&len.to_le_bytes());

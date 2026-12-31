@@ -1,8 +1,11 @@
 use crate::client::AppSnapshot;
 use crate::print_preview::{paint_preview_page, PrintHandle};
 use crate::theme::QbPalette;
+use chrono::Utc;
 use egui::{CornerRadius, RichText, Stroke, TextureHandle};
-use fossbooks_core::starter::demo_dataset;
+use fossbooks_core::{
+    Address, Customer, Invoice, LineItem, Money, PurchaseOrder, SalesOrder, TxnHeader, TxnKind,
+};
 use fossbooks_print::{
     build_customer_statement_doc_branded, build_invoice_doc_branded, build_pick_list_doc_branded,
     build_purchase_order_doc_branded, build_sales_order_doc_branded, extract_palette_from_logo,
@@ -54,6 +57,25 @@ pub struct FormDesignerState {
 pub enum FormDesignerAction {
     None,
     OpenPrintPreview(PrintDoc),
+    SavedBranding,
+}
+
+fn sample_line() -> LineItem {
+    LineItem {
+        line_id: "sample-1".into(),
+        item_id: "sample-item".into(),
+        item_name: "ITEM-001".into(),
+        description: "Sample Line Item".into(),
+        qty_millis: 10_000,
+        uom: "Case".into(),
+        rate: Money(2500),
+        amount: Money(25_000),
+        taxable: false,
+        lot_number: "LOT-001".into(),
+        site_name: "Main Warehouse".into(),
+        invoiced_qty_millis: 10_000,
+        class_name: String::new(),
+    }
 }
 
 fn build_sample_doc(
@@ -61,45 +83,200 @@ fn build_sample_doc(
     branding: &FormBranding,
     snap: &AppSnapshot,
 ) -> PrintDoc {
+    let today = Utc::now().date_naive();
+    let now = Utc::now();
+    let sample_addr = Address {
+        addr1: "100 Commerce Way".into(),
+        city: "Sample City".into(),
+        state: "PA".into(),
+        postal_code: "15000".into(),
+        ..Default::default()
+    };
     match kind {
         FormPreviewKind::Invoice => {
             if let Some(inv) = snap.invoices.first() {
                 build_invoice_doc_branded(branding, inv)
             } else {
-                let ds = demo_dataset();
-                build_invoice_doc_branded(branding, &ds.invoices[0])
+                let inv = Invoice {
+                    header: TxnHeader {
+                        txn_id: "sample-inv".into(),
+                        edit_sequence: 0,
+                        kind: TxnKind::Invoice,
+                        ref_number: "1001".into(),
+                        txn_date: today,
+                        due_date: Some(today + chrono::Duration::days(14)),
+                        ship_date: Some(today),
+                        entity_id: "sample-cust".into(),
+                        entity_name: "Sample Customer".into(),
+                        account_id: "acct-ar".into(),
+                        class_name: String::new(),
+                        po_number: "PO-1001".into(),
+                        terms_name: "Net 14".into(),
+                        sales_rep: String::new(),
+                        ship_via: String::new(),
+                        fob: String::new(),
+                        memo: String::new(),
+                        created_at: now,
+                        updated_at: now,
+                        is_closed: false,
+                    },
+                    bill_address: sample_addr.clone(),
+                    ship_address: sample_addr,
+                    template_name: "Invoice".into(),
+                    lines: vec![sample_line()],
+                    subtotal: Money(25_000),
+                    tax_rate_bps: 0,
+                    tax_amount: Money::ZERO,
+                    total: Money(25_000),
+                    applied_payments: Money::ZERO,
+                    balance_remaining: Money(25_000),
+                    customer_message: branding.thank_you_line.clone(),
+                    source_sales_order_id: None,
+                };
+                build_invoice_doc_branded(branding, &inv)
             }
         }
         FormPreviewKind::SalesOrder => {
             if let Some(so) = snap.sales_orders.first() {
                 build_sales_order_doc_branded(branding, so)
             } else {
-                let ds = demo_dataset();
-                build_sales_order_doc_branded(branding, &ds.sales_orders[0])
+                let so = SalesOrder {
+                    header: TxnHeader {
+                        txn_id: "sample-so".into(),
+                        edit_sequence: 0,
+                        kind: TxnKind::SalesOrder,
+                        ref_number: "SO-1001".into(),
+                        txn_date: today,
+                        due_date: None,
+                        ship_date: Some(today),
+                        entity_id: "sample-cust".into(),
+                        entity_name: "Sample Customer".into(),
+                        account_id: String::new(),
+                        class_name: String::new(),
+                        po_number: "PO-1001".into(),
+                        terms_name: "Net 14".into(),
+                        sales_rep: String::new(),
+                        ship_via: String::new(),
+                        fob: String::new(),
+                        memo: String::new(),
+                        created_at: now,
+                        updated_at: now,
+                        is_closed: false,
+                    },
+                    bill_address: sample_addr.clone(),
+                    ship_address: sample_addr,
+                    lines: vec![sample_line()],
+                    subtotal: Money(25_000),
+                    tax_amount: Money::ZERO,
+                    total: Money(25_000),
+                    is_manually_closed: false,
+                };
+                build_sales_order_doc_branded(branding, &so)
             }
         }
         FormPreviewKind::PurchaseOrder => {
             if let Some(po) = snap.purchase_orders.first() {
                 build_purchase_order_doc_branded(branding, po)
             } else {
-                let ds = demo_dataset();
-                build_purchase_order_doc_branded(branding, &ds.purchase_orders[0])
+                let po = PurchaseOrder {
+                    header: TxnHeader {
+                        txn_id: "sample-po".into(),
+                        edit_sequence: 0,
+                        kind: TxnKind::PurchaseOrder,
+                        ref_number: "PO-1001".into(),
+                        txn_date: today,
+                        due_date: None,
+                        ship_date: None,
+                        entity_id: "sample-vend".into(),
+                        entity_name: "Sample Vendor".into(),
+                        account_id: String::new(),
+                        class_name: String::new(),
+                        po_number: "PO-1001".into(),
+                        terms_name: "Net 30".into(),
+                        sales_rep: String::new(),
+                        ship_via: String::new(),
+                        fob: String::new(),
+                        memo: String::new(),
+                        created_at: now,
+                        updated_at: now,
+                        is_closed: false,
+                    },
+                    vendor_address: sample_addr.clone(),
+                    ship_to_address: sample_addr,
+                    lines: vec![sample_line()],
+                    total: Money(25_000),
+                    is_received_full: false,
+                };
+                build_purchase_order_doc_branded(branding, &po)
             }
         }
         FormPreviewKind::PickList => {
             if let Some(so) = snap.sales_orders.first() {
                 build_pick_list_doc_branded(branding, so, false)
             } else {
-                let ds = demo_dataset();
-                build_pick_list_doc_branded(branding, &ds.sales_orders[0], false)
+                let so = SalesOrder {
+                    header: TxnHeader {
+                        txn_id: "sample-so".into(),
+                        edit_sequence: 0,
+                        kind: TxnKind::SalesOrder,
+                        ref_number: "SO-1001".into(),
+                        txn_date: today,
+                        due_date: None,
+                        ship_date: Some(today),
+                        entity_id: "sample-cust".into(),
+                        entity_name: "Sample Customer".into(),
+                        account_id: String::new(),
+                        class_name: String::new(),
+                        po_number: "PO-1001".into(),
+                        terms_name: "Net 14".into(),
+                        sales_rep: String::new(),
+                        ship_via: String::new(),
+                        fob: String::new(),
+                        memo: String::new(),
+                        created_at: now,
+                        updated_at: now,
+                        is_closed: false,
+                    },
+                    bill_address: sample_addr.clone(),
+                    ship_address: sample_addr,
+                    lines: vec![sample_line()],
+                    subtotal: Money(25_000),
+                    tax_amount: Money::ZERO,
+                    total: Money(25_000),
+                    is_manually_closed: false,
+                };
+                build_pick_list_doc_branded(branding, &so, false)
             }
         }
         FormPreviewKind::Statement => {
             if let Some(c) = snap.customers.first() {
                 build_customer_statement_doc_branded(branding, c, &snap.selected_customer_txns)
             } else {
-                let ds = demo_dataset();
-                build_customer_statement_doc_branded(branding, &ds.customers[0], &[])
+                let c = Customer {
+                    list_id: "sample-cust".into(),
+                    edit_sequence: 0,
+                    name: "Sample Customer".into(),
+                    full_name: "Sample Customer".into(),
+                    company_name: "Sample Customer".into(),
+                    phone: String::new(),
+                    alt_phone: String::new(),
+                    email: String::new(),
+                    contact: String::new(),
+                    bill_address: sample_addr.clone(),
+                    ship_address: sample_addr,
+                    terms_id: None,
+                    terms_name: "Net 14".into(),
+                    price_level_id: None,
+                    price_level_name: String::new(),
+                    sales_rep: String::new(),
+                    resale_number: String::new(),
+                    credit_limit: Money::ZERO,
+                    balance: Money(25_000),
+                    customer_type: String::new(),
+                    is_active: true,
+                    notes: String::new(),
+                };
+                build_customer_statement_doc_branded(branding, &c, &[])
             }
         }
     }
@@ -147,6 +324,7 @@ pub fn render_form_designer(
                             Ok(msg) => {
                                 state.status_msg = msg;
                                 state.status_ok = true;
+                                action = FormDesignerAction::SavedBranding;
                             }
                             Err(e) => {
                                 state.status_msg = e;

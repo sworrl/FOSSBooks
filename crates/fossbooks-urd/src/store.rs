@@ -2,22 +2,23 @@ use crate::crypto::{open_xchacha20, seal_xchacha20, sha512_hex, DerivedKeys};
 use crate::error::UrdError;
 use crate::masterkey::free_space_bytes;
 use crate::sa17_cipher::{encode_qb_username, pack_sa17_password_blob, verify_sa17_password};
+use crate::user_profile::verify_windows_domain_logon;
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use fossbooks_core::ledger::{
     apply_posting_to_accounts, post_bill, post_bill_payment, post_check, post_deposit,
-    post_inventory_adjustment, post_invoice, post_journal_entry, post_receive_payment,
-    JournalPosting,
+    post_inventory_adjustment, post_invoice, post_invoice_with_income_default, post_journal_entry,
+    post_receive_payment, JournalPosting,
 };
 use fossbooks_core::starter::CompanySeed;
 use fossbooks_core::{
-    Account, Bill, BillPayment, BuildAssembly, CheckTxn, Class, CompanyUserAccount, Customer,
-    DepositTxn, Employee, InventoryAdjustment, InventorySite, Invoice, Item, ItemKind,
-    JournalEntry, Money, PageRequest, PageResponse, PriceLevel, PurchaseOrder, RebuildDataReport,
-    ReceivePayment, RegisterEntry, RestoreReport, SalesOrder, SalesTaxCode, Terms, TxnKind,
-    TxnSummary, Vendor, VerifyDataReport,
+    Account, AccountType, Bill, BillPayment, BuildAssembly, ChatMessage, CheckTxn, Class,
+    CompanyUserAccount, Customer, DepositTxn, Employee, HandoffStatus, InventoryAdjustment,
+    InventorySite, Invoice, Item, ItemKind, JournalEntry, Money, PageRequest, PageResponse,
+    PriceLevel, PurchaseOrder, RebuildDataReport, ReceivePayment, RegisterEntry, RestoreReport,
+    SalesOrder, SalesTaxCode, Terms, TxnKind, TxnSummary, Vendor, VerifyDataReport,
 };
 use hmac::{Hmac, Mac};
 use redb::{Database, ReadableTable, TableDefinition};
@@ -153,8 +154,72 @@ pub struct UrdStore {
     write_gate: Mutex<()>,
 }
 
+/// Hard custody guard: UrdStore MUST NEVER open, modify, or delete QuickBooks `.qbw` or SA17 files.
+fn assert_not_qbw_custody_path(path: &Path) -> Result<(), UrdError> {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "qbw" | "adr" | "qbb" | "qbm" | "tlg" | "nd" | "dsn"
+        ) {
+            return Err(UrdError::NotFound(format!(
+                "Refused write/open on QuickBooks custody file '{}'; UrdStore only writes .fbw files.",
+                path.display()
+            )));
+        }
+    }
+    if path.exists() {
+        if let Ok(mut f) = fs::OpenOptions::new().read(true).open(path) {
+            let mut hdr = [0u8; 8];
+            if f.read_exact(&mut hdr).is_ok()
+                && hdr[0..6] == [0, 0, 0, 0, 0, 0]
+                && hdr[6] == 0x69
+            {
+                return Err(UrdError::NotFound(format!(
+                    "Refused write/open on SQL Anywhere 17 file '{}'; UrdStore never modifies .qbw files.",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves a valid account ID from the store's actual Chart of Accounts so postings work on
+/// live QB-imported COAs and all starter editions without hardcoded `acct-*` failures.
+fn resolve_acct_id(
+    accounts: &BTreeMap<String, Account>,
+    preferred: &str,
+    desired_types: &[AccountType],
+    name_hint: Option<&str>,
+) -> String {
+    if !preferred.trim().is_empty() && accounts.contains_key(preferred) {
+        return preferred.to_string();
+    }
+    if let Some(hint) = name_hint {
+        let needle = hint.to_ascii_lowercase();
+        if let Some(a) = accounts.values().find(|a| {
+            desired_types.contains(&a.account_type)
+                && a.name.to_ascii_lowercase().contains(&needle)
+        }) {
+            return a.list_id.clone();
+        }
+    }
+    if let Some(a) = accounts
+        .values()
+        .find(|a| desired_types.contains(&a.account_type))
+    {
+        return a.list_id.clone();
+    }
+    accounts
+        .keys()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| preferred.to_string())
+}
+
 impl UrdStore {
     pub fn open(path: &Path, keys: DerivedKeys) -> Result<Self, UrdError> {
+        assert_not_qbw_custody_path(path)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -182,11 +247,39 @@ impl UrdStore {
     }
 
     fn begin_read(&self) -> Result<redb::ReadTransaction, UrdError> {
-        Ok(self.db.read().unwrap().begin_read()?)
+        Ok(self
+            .db
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin_read()?)
     }
 
     fn begin_write(&self) -> Result<redb::WriteTransaction, UrdError> {
-        Ok(self.db.read().unwrap().begin_write()?)
+        Ok(self
+            .db
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin_write()?)
+    }
+
+    fn persist_posted_accounts(
+        &self,
+        entities: &mut redb::Table<&str, &[u8]>,
+        acct_idx: &mut redb::Table<&str, i64>,
+        accounts: &BTreeMap<String, Account>,
+        posting: &JournalPosting,
+    ) -> Result<(), UrdError> {
+        let mut touched = std::collections::BTreeSet::new();
+        for ln in &posting.lines {
+            touched.insert(ln.account_id.as_str());
+        }
+        for aid in touched {
+            if let Some(acct) = accounts.get(aid) {
+                acct_idx.insert(aid, acct.balance.cents())?;
+                self.put_encrypted(entities, &format!("acct:{aid}"), acct)?;
+            }
+        }
+        Ok(())
     }
 
     fn ensure_tables(&self) -> Result<(), UrdError> {
@@ -799,16 +892,57 @@ impl UrdStore {
             let old_inv: Option<Invoice> = self.get_encrypted(&entities, &key)?;
             let old_bal = old_inv.as_ref().map(|i| i.balance_remaining.cents()).unwrap_or(0);
 
-            // Post GL delta only on new invoice creation (edits replace metadata & adjust AR diff)
+            // Post GL delta on new invoice creation (resolved dynamically against store COA)
             if old_inv.is_none() {
-                let posting = post_invoice(0, &inv, &items, "acct-ar", "acct-salestax", actor)?;
+                let ar_id = resolve_acct_id(
+                    &accounts,
+                    if inv.header.account_id.is_empty() {
+                        "acct-ar"
+                    } else {
+                        inv.header.account_id.as_str()
+                    },
+                    &[AccountType::AccountsReceivable],
+                    Some("receivable"),
+                );
+                inv.header.account_id = ar_id.clone();
+                let tax_id = resolve_acct_id(
+                    &accounts,
+                    "acct-salestax",
+                    &[AccountType::OtherCurrentLiability],
+                    Some("tax"),
+                );
+                let inc_id = resolve_acct_id(
+                    &accounts,
+                    "acct-sales",
+                    &[AccountType::Income, AccountType::OtherIncome],
+                    Some("sales"),
+                );
+                let mut resolved_items = items.clone();
+                for it in resolved_items.values_mut() {
+                    if !accounts.contains_key(&it.income_account_id) {
+                        it.income_account_id = inc_id.clone();
+                    }
+                    if !it.cogs_account_id.is_empty() && !accounts.contains_key(&it.cogs_account_id) {
+                        it.cogs_account_id.clear();
+                    }
+                    if !it.asset_account_id.is_empty() && !accounts.contains_key(&it.asset_account_id) {
+                        it.asset_account_id.clear();
+                    }
+                }
+                let posting = post_invoice_with_income_default(
+                    0,
+                    &inv,
+                    &resolved_items,
+                    &ar_id,
+                    &tax_id,
+                    &inc_id,
+                    actor,
+                )?;
                 self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
                 apply_posting_to_accounts(&mut accounts, &posting)?;
-                for (aid, acct) in &accounts {
-                    acct_idx.insert(aid.as_str(), acct.balance.cents())?;
-                }
+                self.persist_posted_accounts(&mut entities, &mut acct_idx, &accounts, &posting)?;
                 for ln in &inv.lines {
-                    if let Some(it) = items.get(&ln.item_id) {
+                    if let Some(mut it) = items.get(&ln.item_id).cloned() {
                         if matches!(it.kind, ItemKind::Inventory | ItemKind::InventoryAssembly) {
                             let cur = item_idx
                                 .get(it.list_id.as_str())?
@@ -823,6 +957,8 @@ impl UrdStore {
                                 qty_on_sales_order_millis: cur.qty_on_sales_order_millis,
                                 qty_on_po_millis: cur.qty_on_po_millis,
                             };
+                            it.qty_on_hand_millis = next.qty_on_hand_millis;
+                            self.put_encrypted(&mut entities, &format!("item:{}", it.list_id), &it)?;
                             let sp_bytes = serde_json::to_vec(&next)?;
                             item_idx.insert(it.list_id.as_str(), sp_bytes.as_slice())?;
                         }
@@ -835,7 +971,15 @@ impl UrdStore {
                 .map(|v| v.value())
                 .unwrap_or(0);
             let delta_bal = inv.balance_remaining.cents() - old_bal;
-            cust_idx.insert(inv.header.entity_id.as_str(), cur_cust_bal + delta_bal)?;
+            let next_cust_bal = cur_cust_bal + delta_bal;
+            if !inv.header.entity_id.is_empty() {
+                cust_idx.insert(inv.header.entity_id.as_str(), next_cust_bal)?;
+                let ckey = format!("cust:{}", inv.header.entity_id);
+                if let Some(mut c) = self.get_encrypted::<Customer>(&entities, &ckey)? {
+                    c.balance = Money(next_cust_bal);
+                    self.put_encrypted(&mut entities, &ckey, &c)?;
+                }
+            }
 
             self.put_encrypted(&mut entities, &key, &inv)?;
             write_cust_txn_idx(
@@ -898,12 +1042,29 @@ impl UrdStore {
                 })
                 .collect();
 
-            let posting = post_receive_payment(0, &pmt, "acct-ar", actor)?;
+            let key = format!("pmt:{}", pmt.header.txn_id);
+            if self.get_encrypted::<ReceivePayment>(&entities, &key)?.is_some() {
+                return Err(UrdError::Core(fossbooks_core::CoreError::Validation(format!(
+                    "Payment '{}' is already posted",
+                    pmt.header.txn_id
+                ))));
+            }
+            let ar_id = resolve_acct_id(
+                &accounts,
+                "acct-ar",
+                &[AccountType::AccountsReceivable],
+                Some("receivable"),
+            );
+            pmt.deposit_to_account_id = resolve_acct_id(
+                &accounts,
+                &pmt.deposit_to_account_id,
+                &[AccountType::OtherCurrentAsset, AccountType::Bank],
+                Some("undeposited"),
+            );
+            let posting = post_receive_payment(0, &pmt, &ar_id, actor)?;
             self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
             apply_posting_to_accounts(&mut accounts, &posting)?;
-            for (aid, acct) in &accounts {
-                acct_idx.insert(aid.as_str(), acct.balance.cents())?;
-            }
+            self.persist_posted_accounts(&mut entities, &mut acct_idx, &accounts, &posting)?;
 
             // Apply payment against referenced invoices
             for app in &pmt.applied {
@@ -938,12 +1099,16 @@ impl UrdStore {
                 .get(pmt.header.entity_id.as_str())?
                 .map(|v| v.value())
                 .unwrap_or(0);
-            cust_idx.insert(
-                pmt.header.entity_id.as_str(),
-                cur_cust_bal - pmt.total_amount.cents(),
-            )?;
+            let next_cust_bal = cur_cust_bal - pmt.total_amount.cents();
+            if !pmt.header.entity_id.is_empty() {
+                cust_idx.insert(pmt.header.entity_id.as_str(), next_cust_bal)?;
+                let ckey = format!("cust:{}", pmt.header.entity_id);
+                if let Some(mut c) = self.get_encrypted::<Customer>(&entities, &ckey)? {
+                    c.balance = Money(next_cust_bal);
+                    self.put_encrypted(&mut entities, &ckey, &c)?;
+                }
+            }
 
-            let key = format!("pmt:{}", pmt.header.txn_id);
             self.put_encrypted(&mut entities, &key, &pmt)?;
             write_cust_txn_idx(
                 &mut cust_txns,
@@ -1069,14 +1234,57 @@ impl UrdStore {
                 .map(|i| (i.list_id.clone(), i))
                 .collect();
 
-            let posting = post_bill(0, &bill, &items, "acct-utilities", actor)?;
+            let key = format!("bill:{}", bill.header.txn_id);
+            if self.get_encrypted::<Bill>(&entities, &key)?.is_some() {
+                return Err(UrdError::Core(fossbooks_core::CoreError::Validation(format!(
+                    "Bill '{}' is already posted",
+                    bill.header.txn_id
+                ))));
+            }
+            let mut item_idx = wtx.open_table(IDX_ITEM_STOCK)?;
+            bill.ap_account_id = resolve_acct_id(
+                &accounts,
+                &bill.ap_account_id,
+                &[AccountType::AccountsPayable],
+                Some("payable"),
+            );
+            let default_exp = resolve_acct_id(
+                &accounts,
+                "acct-utilities",
+                &[AccountType::Expense, AccountType::CostOfGoodsSold],
+                None,
+            );
+            let posting = post_bill(0, &bill, &items, &default_exp, actor)?;
             self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
             apply_posting_to_accounts(&mut accounts, &posting)?;
-            for (aid, acct) in &accounts {
-                acct_idx.insert(aid.as_str(), acct.balance.cents())?;
+            self.persist_posted_accounts(&mut entities, &mut acct_idx, &accounts, &posting)?;
+
+            for ln in &bill.lines {
+                if let Some(mut it) = items.get(&ln.item_id).cloned() {
+                    if matches!(it.kind, ItemKind::Inventory | ItemKind::InventoryAssembly)
+                        && ln.qty_millis != 0
+                    {
+                        let cur = item_idx
+                            .get(it.list_id.as_str())?
+                            .and_then(|v| serde_json::from_slice::<StockProjection>(v.value()).ok())
+                            .unwrap_or(StockProjection {
+                                qty_on_hand_millis: it.qty_on_hand_millis,
+                                qty_on_sales_order_millis: it.qty_on_sales_order_millis,
+                                qty_on_po_millis: it.qty_on_po_millis,
+                            });
+                        let next = StockProjection {
+                            qty_on_hand_millis: cur.qty_on_hand_millis + ln.qty_millis,
+                            qty_on_sales_order_millis: cur.qty_on_sales_order_millis,
+                            qty_on_po_millis: cur.qty_on_po_millis,
+                        };
+                        it.qty_on_hand_millis = next.qty_on_hand_millis;
+                        self.put_encrypted(&mut entities, &format!("item:{}", it.list_id), &it)?;
+                        let sp_bytes = serde_json::to_vec(&next)?;
+                        item_idx.insert(it.list_id.as_str(), sp_bytes.as_slice())?;
+                    }
+                }
             }
 
-            let key = format!("bill:{}", bill.header.txn_id);
             self.put_encrypted(&mut entities, &key, &bill)?;
             if !bill.header.entity_id.is_empty() {
                 let vk = format!("vend:{}", bill.header.entity_id);
@@ -1167,12 +1375,29 @@ impl UrdStore {
                 })
                 .collect();
 
-            let posting = post_bill_payment(0, &pmt, "acct-ap", actor)?;
+            let pkey = format!("billpmt:{}", pmt.header.txn_id);
+            if self.get_encrypted::<BillPayment>(&entities, &pkey)?.is_some() {
+                return Err(UrdError::Core(fossbooks_core::CoreError::Validation(format!(
+                    "Bill payment '{}' is already posted",
+                    pmt.header.txn_id
+                ))));
+            }
+            let ap_id = resolve_acct_id(
+                &accounts,
+                "acct-ap",
+                &[AccountType::AccountsPayable],
+                Some("payable"),
+            );
+            pmt.pay_from_account_id = resolve_acct_id(
+                &accounts,
+                &pmt.pay_from_account_id,
+                &[AccountType::Bank],
+                None,
+            );
+            let posting = post_bill_payment(0, &pmt, &ap_id, actor)?;
             self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
             apply_posting_to_accounts(&mut accounts, &posting)?;
-            for (aid, acct) in &accounts {
-                acct_idx.insert(aid.as_str(), acct.balance.cents())?;
-            }
+            self.persist_posted_accounts(&mut entities, &mut acct_idx, &accounts, &posting)?;
 
             let mut vendor_deltas: BTreeMap<String, i64> = BTreeMap::new();
             for app in &pmt.applied {
@@ -1237,14 +1462,30 @@ impl UrdStore {
                 .map(|i| (i.list_id.clone(), i))
                 .collect();
 
-            let posting = post_check(0, &chk, &items, "acct-utilities", actor)?;
+            let key = format!("chk:{}", chk.header.txn_id);
+            if self.get_encrypted::<CheckTxn>(&entities, &key)?.is_some() {
+                return Err(UrdError::Core(fossbooks_core::CoreError::Validation(format!(
+                    "Check '{}' is already posted",
+                    chk.header.txn_id
+                ))));
+            }
+            chk.bank_account_id = resolve_acct_id(
+                &accounts,
+                &chk.bank_account_id,
+                &[AccountType::Bank],
+                None,
+            );
+            let default_exp = resolve_acct_id(
+                &accounts,
+                "acct-utilities",
+                &[AccountType::Expense, AccountType::CostOfGoodsSold],
+                None,
+            );
+            let posting = post_check(0, &chk, &items, &default_exp, actor)?;
             self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
             apply_posting_to_accounts(&mut accounts, &posting)?;
-            for (aid, acct) in &accounts {
-                acct_idx.insert(aid.as_str(), acct.balance.cents())?;
-            }
+            self.persist_posted_accounts(&mut entities, &mut acct_idx, &accounts, &posting)?;
 
-            let key = format!("chk:{}", chk.header.txn_id);
             self.put_encrypted(&mut entities, &key, &chk)?;
             let raw = serde_json::to_vec(&chk)?;
             self.append_audit(&mut audit, &mut meta, actor, "POST_CHECK", &key, &raw)?;
@@ -1281,14 +1522,24 @@ impl UrdStore {
                 })
                 .collect();
 
+            let key = format!("dep:{}", dep.header.txn_id);
+            if self.get_encrypted::<DepositTxn>(&entities, &key)?.is_some() {
+                return Err(UrdError::Core(fossbooks_core::CoreError::Validation(format!(
+                    "Deposit '{}' is already posted",
+                    dep.header.txn_id
+                ))));
+            }
+            dep.deposit_to_account_id = resolve_acct_id(
+                &accounts,
+                &dep.deposit_to_account_id,
+                &[AccountType::Bank],
+                None,
+            );
             let posting = post_deposit(0, &dep, actor)?;
             self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
             apply_posting_to_accounts(&mut accounts, &posting)?;
-            for (aid, acct) in &accounts {
-                acct_idx.insert(aid.as_str(), acct.balance.cents())?;
-            }
+            self.persist_posted_accounts(&mut entities, &mut acct_idx, &accounts, &posting)?;
 
-            let key = format!("dep:{}", dep.header.txn_id);
             self.put_encrypted(&mut entities, &key, &dep)?;
             let raw = serde_json::to_vec(&dep)?;
             self.append_audit(&mut audit, &mut meta, actor, "POST_DEPOSIT", &key, &raw)?;
@@ -1349,19 +1600,34 @@ impl UrdStore {
                     (a.list_id.clone(), a)
                 })
                 .collect();
-            let inv_acct = if it.asset_account_id.is_empty() {
-                "acct-inventory"
-            } else {
-                it.asset_account_id.as_str()
-            };
-            let posting = post_inventory_adjustment(0, &adj, inv_acct, actor)?;
+            let akey = format!("invadj:{}", adj.header.txn_id);
+            if self.get_encrypted::<InventoryAdjustment>(&entities, &akey)?.is_some() {
+                return Err(UrdError::Core(fossbooks_core::CoreError::Validation(format!(
+                    "Inventory adjustment '{}' is already posted",
+                    adj.header.txn_id
+                ))));
+            }
+            let inv_acct = resolve_acct_id(
+                &accounts,
+                if it.asset_account_id.is_empty() {
+                    "acct-inventory"
+                } else {
+                    it.asset_account_id.as_str()
+                },
+                &[AccountType::OtherCurrentAsset],
+                Some("inventory"),
+            );
+            adj.adjustment_account_id = resolve_acct_id(
+                &accounts,
+                &adj.adjustment_account_id,
+                &[AccountType::CostOfGoodsSold, AccountType::Expense],
+                Some("shrink"),
+            );
+            let posting = post_inventory_adjustment(0, &adj, &inv_acct, actor)?;
             self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
             apply_posting_to_accounts(&mut accounts, &posting)?;
-            for (aid, acct) in &accounts {
-                acct_idx.insert(aid.as_str(), acct.balance.cents())?;
-            }
+            self.persist_posted_accounts(&mut entities, &mut acct_idx, &accounts, &posting)?;
 
-            let akey = format!("invadj:{}", adj.header.txn_id);
             self.put_encrypted(&mut entities, &akey, &adj)?;
             let raw = serde_json::to_vec(&adj)?;
             self.append_audit(&mut audit, &mut meta, actor, "ADJUST_INVENTORY", &akey, &raw)?;
@@ -1472,14 +1738,18 @@ impl UrdStore {
                 })
                 .collect();
 
+            let key = format!("je:{}", je.header.txn_id);
+            if self.get_encrypted::<JournalEntry>(&entities, &key)?.is_some() {
+                return Err(UrdError::Core(fossbooks_core::CoreError::Validation(format!(
+                    "Journal entry '{}' is already posted",
+                    je.header.txn_id
+                ))));
+            }
             let posting = post_journal_entry(0, &je, actor)?;
             self.append_journal(&mut journal_tbl, &mut meta, &posting)?;
             apply_posting_to_accounts(&mut accounts, &posting)?;
-            for (aid, acct) in &accounts {
-                acct_idx.insert(aid.as_str(), acct.balance.cents())?;
-            }
+            self.persist_posted_accounts(&mut entities, &mut acct_idx, &accounts, &posting)?;
 
-            let key = format!("je:{}", je.header.txn_id);
             self.put_encrypted(&mut entities, &key, &je)?;
             let raw = serde_json::to_vec(&je)?;
             self.append_audit(&mut audit, &mut meta, actor, "POST_JE", &key, &raw)?;
@@ -2185,12 +2455,22 @@ impl UrdStore {
                 }
                 let key = format!("user:{}", u.display_username.to_ascii_lowercase());
                 let existing: Option<StoredCompanyUser> = self.get_encrypted(&entities, &key)?;
+                let sa17_password_blob_hex = if let Some(b) = u.password_blob {
+                    Some(hex::encode(b))
+                } else if u.password_unparsed {
+                    existing
+                        .as_ref()
+                        .and_then(|e| e.sa17_password_blob_hex.clone())
+                        .or_else(|| Some("unparsed".into()))
+                } else {
+                    None
+                };
                 let rec = StoredCompanyUser {
                     username: u.display_username.clone(),
                     db_username: u.db_username.clone(),
                     role: u.role_hint.clone(),
                     is_active: true,
-                    sa17_password_blob_hex: u.password_blob.map(hex::encode),
+                    sa17_password_blob_hex,
                     auth_origin: "Synced QBW ISYSUSER".into(),
                     created_at: existing
                         .as_ref()
@@ -2272,76 +2552,321 @@ impl UrdStore {
                 "Enter your company User Name before signing in.".into(),
             ));
         }
-        let key = format!("user:{}", trimmed.to_ascii_lowercase());
-        let _guard = self.write_gate.lock().unwrap();
+
+        // Phase 1: Verify credentials under a ReadTransaction so failed logins never block writers.
+        let bare_sam = trimmed
+            .split_once('\\')
+            .map(|(_, s)| s.trim())
+            .or_else(|| trimmed.split_once('@').map(|(s, _)| s.trim()))
+            .unwrap_or(trimmed);
+
+        let users: Vec<StoredCompanyUser> = {
+            let rtx = self.begin_read()?;
+            let entities = rtx.open_table(ENTITIES)?;
+            self.scan_prefix(&entities, "user:")?
+        };
+
+        if users.is_empty() {
+            if !password.is_empty() {
+                if let Ok(ad_id) = verify_windows_domain_logon(trimmed, password) {
+                    return Ok(CompanyUserAccount {
+                        username: ad_id,
+                        role: "Domain User".into(),
+                        is_active: true,
+                        has_password: true,
+                        auth_origin: "Windows AD Domain".into(),
+                        created_at: Utc::now(),
+                        last_login_at: Some(Utc::now()),
+                    });
+                }
+            }
+            if !trimmed.eq_ignore_ascii_case("Admin") || !password.is_empty() {
+                return Err(UrdError::Auth(
+                    "Legacy .fbw store has no user directory yet; sign in as 'Admin' with blank password and configure users.".into(),
+                ));
+            }
+            return Ok(CompanyUserAccount {
+                username: "Admin".into(),
+                role: "QuickBooks Administrator".into(),
+                is_active: true,
+                has_password: false,
+                auth_origin: "Legacy Compatibility".into(),
+                created_at: Utc::now(),
+                last_login_at: Some(Utc::now()),
+            });
+        }
+
+        let matched_opt = users.into_iter().find(|u| {
+            u.username.eq_ignore_ascii_case(trimmed) || u.username.eq_ignore_ascii_case(bare_sam)
+        });
+
+        let mut verified_user: Option<StoredCompanyUser> = None;
+        let mut ad_only_account: Option<CompanyUserAccount> = None;
+
+        match matched_opt {
+            Some(matched) => {
+                if !matched.is_active {
+                    return Err(UrdError::Auth(format!(
+                        "Account '{}' is inactive.",
+                        matched.username
+                    )));
+                }
+                let hash_ok = match &matched.sa17_password_blob_hex {
+                    Some(hex_blob) if hex_blob == "unparsed" => false,
+                    Some(hex_blob) => {
+                        let bytes = hex::decode(hex_blob)
+                            .map_err(|_| UrdError::Crypto("corrupt stored password hash".into()))?;
+                        verify_sa17_password(&matched.db_username, password, &bytes)
+                    }
+                    None => password.is_empty(),
+                };
+                if hash_ok {
+                    verified_user = Some(matched);
+                } else if !password.is_empty() && verify_windows_domain_logon(trimmed, password).is_ok() {
+                    verified_user = Some(matched);
+                } else {
+                    return Err(UrdError::Auth(format!(
+                        "Invalid password for '{}'.",
+                        matched.username
+                    )));
+                }
+            }
+            None => {
+                if !password.is_empty() {
+                    if let Ok(ad_id) = verify_windows_domain_logon(trimmed, password) {
+                        ad_only_account = Some(CompanyUserAccount {
+                            username: ad_id,
+                            role: "Domain User".into(),
+                            is_active: true,
+                            has_password: true,
+                            auth_origin: "Windows AD Domain".into(),
+                            created_at: Utc::now(),
+                            last_login_at: Some(Utc::now()),
+                        });
+                    } else {
+                        return Err(UrdError::Auth(format!(
+                            "Invalid username or password for '{trimmed}'."
+                        )));
+                    }
+                } else {
+                    return Err(UrdError::Auth(format!(
+                        "Invalid username or password for '{trimmed}'."
+                    )));
+                }
+            }
+        }
+
+        // Phase 2: Stamp last_login_at + append USER_LOGIN audit under write lock.
+        let _guard = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
         let wtx = self.begin_write()?;
         let account = {
             let mut entities = wtx.open_table(ENTITIES)?;
             let mut audit = wtx.open_table(AUDIT_CHAIN)?;
             let mut meta = wtx.open_table(META)?;
 
-            let users: Vec<StoredCompanyUser> = self.scan_prefix(&entities, "user:")?;
-            if users.is_empty() {
-                if !trimmed.eq_ignore_ascii_case("Admin") || !password.is_empty() {
-                    return Err(UrdError::Auth(
-                        "Legacy .fbw store has no user directory yet; sign in as 'Admin' with blank password and configure users.".into(),
-                    ));
-                }
-                return Ok(CompanyUserAccount {
-                    username: "Admin".into(),
-                    role: "QuickBooks Administrator".into(),
-                    is_active: true,
-                    has_password: false,
-                    auth_origin: "Legacy Compatibility".into(),
-                    created_at: Utc::now(),
-                    last_login_at: Some(Utc::now()),
-                });
+            if let Some(mut matched) = verified_user {
+                let key = format!("user:{}", matched.username.to_ascii_lowercase());
+                matched.last_login_at = Some(Utc::now());
+                self.put_encrypted(&mut entities, &key, &matched)?;
+                let public = matched.to_public();
+                let raw = serde_json::to_vec(&public)?;
+                self.append_audit(&mut audit, &mut meta, &public.username, "USER_LOGIN", &key, &raw)?;
+                public
+            } else {
+                let public = ad_only_account.unwrap();
+                let raw = serde_json::to_vec(&public)?;
+                self.append_audit(
+                    &mut audit,
+                    &mut meta,
+                    &public.username,
+                    "USER_LOGIN_AD",
+                    &format!("ad:{}", public.username),
+                    &raw,
+                )?;
+                public
             }
-
-            let mut matched = users
-                .into_iter()
-                .find(|u| u.username.eq_ignore_ascii_case(trimmed))
-                .ok_or_else(|| {
-                    UrdError::Auth(format!("Invalid username or password for '{trimmed}'."))
-                })?;
-
-            if !matched.is_active {
-                return Err(UrdError::Auth(format!(
-                    "Account '{}' is inactive.",
-                    matched.username
-                )));
-            }
-
-            match &matched.sa17_password_blob_hex {
-                Some(hex_blob) => {
-                    let bytes = hex::decode(hex_blob)
-                        .map_err(|_| UrdError::Crypto("corrupt stored password hash".into()))?;
-                    if !verify_sa17_password(&matched.db_username, password, &bytes) {
-                        return Err(UrdError::Auth(format!(
-                            "Invalid password for '{}'.",
-                            matched.username
-                        )));
-                    }
-                }
-                None => {
-                    if !password.is_empty() {
-                        return Err(UrdError::Auth(format!(
-                            "Invalid password for '{}' (account has no password set).",
-                            matched.username
-                        )));
-                    }
-                }
-            }
-
-            matched.last_login_at = Some(Utc::now());
-            self.put_encrypted(&mut entities, &key, &matched)?;
-            let public = matched.to_public();
-            let raw = serde_json::to_vec(&public)?;
-            self.append_audit(&mut audit, &mut meta, &public.username, "USER_LOGIN", &key, &raw)?;
-            public
         };
         wtx.commit()?;
         Ok(account)
+    }
+
+    /// Upserts live mirrored entities (accounts, customers, vendors, items, invoices) from Piparr/QB
+    /// into the shared encrypted Urðarbrunnr store while keeping any locally posted URD transactions intact.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_mirror_snapshot(
+        &self,
+        company_name: Option<&str>,
+        accounts: &[Account],
+        customers: &[Customer],
+        vendors: &[Vendor],
+        items: &[Item],
+        invoices: &[Invoice],
+        actor: &str,
+    ) -> Result<u64, UrdError> {
+        let _guard = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let wtx = self.begin_write()?;
+        let mut upserted = 0u64;
+        {
+            let mut meta = wtx.open_table(META)?;
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let mut acct_idx = wtx.open_table(IDX_ACCOUNT_BALANCES)?;
+            let mut cust_idx = wtx.open_table(IDX_CUSTOMER_BALANCES)?;
+            let mut cust_txns = wtx.open_table(IDX_CUSTOMER_TXNS)?;
+            let mut item_idx = wtx.open_table(IDX_ITEM_STOCK)?;
+            let mut audit = wtx.open_table(AUDIT_CHAIN)?;
+
+            if let Some(cn) = company_name.map(str::trim).filter(|s| !s.is_empty()) {
+                meta.insert("company_name", cn.as_bytes())?;
+            }
+            meta.insert("initialized", b"1".as_slice())?;
+
+            for a in accounts {
+                if a.list_id.trim().is_empty() {
+                    continue;
+                }
+                self.put_encrypted(&mut entities, &format!("acct:{}", a.list_id), a)?;
+                acct_idx.insert(a.list_id.as_str(), a.balance.cents())?;
+                upserted += 1;
+            }
+            for c in customers {
+                if c.list_id.trim().is_empty() {
+                    continue;
+                }
+                self.put_encrypted(&mut entities, &format!("cust:{}", c.list_id), c)?;
+                cust_idx.insert(c.list_id.as_str(), c.balance.cents())?;
+                upserted += 1;
+            }
+            for v in vendors {
+                if v.list_id.trim().is_empty() {
+                    continue;
+                }
+                self.put_encrypted(&mut entities, &format!("vend:{}", v.list_id), v)?;
+                upserted += 1;
+            }
+            for it in items {
+                if it.list_id.trim().is_empty() {
+                    continue;
+                }
+                self.put_encrypted(&mut entities, &format!("item:{}", it.list_id), it)?;
+                let sp = serde_json::to_vec(&StockProjection {
+                    qty_on_hand_millis: it.qty_on_hand_millis,
+                    qty_on_sales_order_millis: it.qty_on_sales_order_millis,
+                    qty_on_po_millis: it.qty_on_po_millis,
+                })?;
+                item_idx.insert(it.list_id.as_str(), sp.as_slice())?;
+                upserted += 1;
+            }
+            for inv in invoices {
+                if inv.header.txn_id.trim().is_empty() {
+                    continue;
+                }
+                let key = format!("inv:{}", inv.header.txn_id);
+                self.put_encrypted(&mut entities, &key, inv)?;
+                write_cust_txn_idx(
+                    &mut cust_txns,
+                    &TxnSummary {
+                        txn_id: inv.header.txn_id.clone(),
+                        kind: TxnKind::Invoice,
+                        ref_number: inv.header.ref_number.clone(),
+                        txn_date: inv.header.txn_date,
+                        entity_id: inv.header.entity_id.clone(),
+                        entity_name: inv.header.entity_name.clone(),
+                        account_name: "Accounts Receivable".into(),
+                        amount: inv.total,
+                        open_balance: inv.balance_remaining,
+                        memo: inv.header.memo.clone(),
+                        sales_rep: inv.header.sales_rep.clone(),
+                        terms_name: inv.header.terms_name.clone(),
+                        due_date: inv.header.due_date,
+                    },
+                )?;
+                upserted += 1;
+            }
+            let summary = format!(
+                "MIRROR_SYNC accts={} custs={} vends={} items={} invs={}",
+                accounts.len(),
+                customers.len(),
+                vendors.len(),
+                items.len(),
+                invoices.len()
+            );
+            self.append_audit(
+                &mut audit,
+                &mut meta,
+                actor,
+                "MIRROR_SYNC",
+                "piparr-mirror",
+                summary.as_bytes(),
+            )?;
+        }
+        wtx.commit()?;
+        Ok(upserted)
+    }
+
+    pub fn list_chat_messages(&self) -> Result<Vec<ChatMessage>, UrdError> {
+        let rtx = self.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        let mut msgs: Vec<ChatMessage> = self.scan_prefix(&entities, "chat:")?;
+        msgs.sort_by_key(|m| m.timestamp);
+        if msgs.len() > 2000 {
+            let drain = msgs.len() - 2000;
+            msgs.drain(0..drain);
+        }
+        Ok(msgs)
+    }
+
+    pub fn save_chat_message(&self, msg: &ChatMessage) -> Result<(), UrdError> {
+        let _guard = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let wtx = self.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            self.put_encrypted(&mut entities, &format!("chat:{}", msg.id), msg)?;
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_chat_handoff(
+        &self,
+        message_id: &str,
+        status: HandoffStatus,
+        claimed_by: Option<String>,
+    ) -> Result<(), UrdError> {
+        let _guard = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let wtx = self.begin_write()?;
+        {
+            let mut entities = wtx.open_table(ENTITIES)?;
+            let key = format!("chat:{message_id}");
+            if let Some(mut m) = self.get_encrypted::<ChatMessage>(&entities, &key)? {
+                if let Some(att) = &mut m.attachment {
+                    att.status = status;
+                    if let Some(cb) = claimed_by {
+                        att.claimed_by = Some(cb);
+                    }
+                }
+                self.put_encrypted(&mut entities, &key, &m)?;
+            }
+        }
+        wtx.commit()?;
+        Ok(())
+    }
+
+    pub fn find_invoice_by_ref_or_id(
+        &self,
+        ref_number: &str,
+        txn_id: Option<&str>,
+    ) -> Result<Option<Invoice>, UrdError> {
+        let rtx = self.begin_read()?;
+        let entities = rtx.open_table(ENTITIES)?;
+        if let Some(tid) = txn_id.filter(|s| !s.trim().is_empty()) {
+            if let Some(inv) = self.get_encrypted::<Invoice>(&entities, &format!("inv:{tid}"))? {
+                return Ok(Some(inv));
+            }
+        }
+        let all: Vec<Invoice> = self.scan_prefix(&entities, "inv:")?;
+        Ok(all
+            .into_iter()
+            .find(|i| i.header.ref_number.eq_ignore_ascii_case(ref_number)))
     }
 
     /// Runs full QuickBooks Verify Data parity: SHA-512 audit chain, decrypt all entities,
@@ -2552,10 +3077,11 @@ impl UrdStore {
         gunzip.read_to_end(&mut raw)?;
         let snap: BackupSnapshot = serde_json::from_slice(&raw)?;
 
+        assert_not_qbw_custody_path(target_path)?;
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = target_path.with_extension("fbw.restore_tmp");
+        let tmp = target_path.with_extension(format!("fbw.restore_{}.tmp", uuid::Uuid::new_v4()));
         let _ = fs::remove_file(&tmp);
 
         let entity_count = snap.entities.len() as u64;
@@ -2617,9 +3143,17 @@ impl UrdStore {
         };
 
         if target_path.exists() {
-            let _ = fs::remove_file(target_path);
+            let prev_bak = target_path.with_extension(format!("fbw.pre_restore_{}", uuid::Uuid::new_v4()));
+            fs::rename(target_path, &prev_bak)?;
+            if let Err(e) = fs::rename(&tmp, target_path) {
+                let _ = fs::rename(&prev_bak, target_path);
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            let _ = fs::remove_file(&prev_bak);
+        } else {
+            fs::rename(&tmp, target_path)?;
         }
-        fs::rename(&tmp, target_path)?;
 
         Ok(RestoreReport {
             ok: true,
@@ -2973,14 +3507,37 @@ mod tests {
         assert!(store.authenticate_user("unknown", "Admin!2026").is_err());
         assert!(store.delete_company_user("Admin", "Admin").is_err());
 
+        // 1b. Post a new invoice and prove Verify Data + Rebuild Data preserve every balance
+        let mut new_inv = seed.invoices[0].clone();
+        new_inv.header.txn_id = "inv-verify-parity-1".into();
+        new_inv.header.ref_number = "39901".into();
+        new_inv.applied_payments = Money::ZERO;
+        new_inv.balance_remaining = new_inv.total;
+        store.post_invoice(new_inv.clone(), "Admin").unwrap();
+        let ar_before_rebuild = store
+            .list_accounts()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.list_id == "acct-ar")
+            .unwrap()
+            .balance;
+
         // 2. Verify Data & Rebuild Data
         let ver = store.verify_data_full().unwrap();
-        assert!(ver.ok, "verify issues: {:?}", ver.issues);
+        assert!(ver.ok, "verify issues after post_invoice: {:?}", ver.issues);
         assert!(ver.entities_checked >= 10);
 
         let reb = store.rebuild_data_full(&bak_dir, "Admin").unwrap();
         assert!(reb.ok);
         assert!(Path::new(&reb.backup_path).exists());
+        let ar_after_rebuild = store
+            .list_accounts()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.list_id == "acct-ar")
+            .unwrap()
+            .balance;
+        assert_eq!(ar_before_rebuild, ar_after_rebuild, "rebuild wiped posted AR balance");
 
         // 3. Sealed Backup & Restore roundtrip preserving user login & audit chain
         let bak_path = bak_dir.join("manual.fbwbak");

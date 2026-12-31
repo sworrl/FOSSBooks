@@ -153,18 +153,31 @@ pub fn infer_company_label(file_path: &str, kind: CompanyFileKind) -> String {
 }
 
 pub fn detect_kind_from_path(path: &str) -> CompanyFileKind {
-    let lower = path.trim().to_ascii_lowercase();
+    let trimmed = path.trim();
+    let lower = trimmed.to_ascii_lowercase();
     if lower.ends_with(".qbw") || lower.ends_with(".adr") || lower.ends_with(".qbb") {
-        CompanyFileKind::QuickBooksQbw
-    } else if lower.starts_with("tcp://") || lower.starts_with("http://") || lower.starts_with("https://") {
-        CompanyFileKind::LanServer
-    } else {
-        CompanyFileKind::UrdFbw
+        return CompanyFileKind::QuickBooksQbw;
     }
+    if lower.starts_with("tcp://")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+    {
+        return CompanyFileKind::LanServer;
+    }
+    // Detect bare host:port (e.g. 198.51.100.10:24840 or db-host:24840), excluding Windows drive paths (C:\...)
+    if !trimmed.contains('\\') && !trimmed.contains('/') {
+        if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+            if host.len() > 1 && !port_str.is_empty() && port_str.parse::<u16>().is_ok() {
+                return CompanyFileKind::LanServer;
+            }
+        }
+    }
+    CompanyFileKind::UrdFbw
 }
 
 pub struct CompanyStartupState {
     pub initialized: bool,
+    pub hide_dev_shortcuts: bool,
     pub identity: UserSessionIdentity,
     pub recent: Vec<RecentCompanyEntry>,
     pub selected_idx: Option<usize>,
@@ -185,6 +198,7 @@ impl Default for CompanyStartupState {
     fn default() -> Self {
         Self {
             initialized: false,
+            hide_dev_shortcuts: false,
             identity: UserSessionIdentity::default(),
             recent: Vec::new(),
             selected_idx: None,
@@ -227,6 +241,8 @@ impl CompanyStartupState {
     }
 
     pub fn open_login_dialog(&mut self, entry: RecentCompanyEntry, startup: &dyn StartupHandle) {
+        self.status_msg.clear();
+        self.status_ok = true;
         self.login_username = entry
             .saved_username
             .clone()
@@ -586,47 +602,49 @@ pub fn render_company_startup(
                         }
                         ui.add_space(8.0);
 
-                        if action_card_btn(
-                            ui,
-                            pal,
-                            "Create a New Company (7 Editions)",
-                            "Provision a clean encrypted Urðarbrunnr file for your industry",
-                            pal.green,
-                        ) {
-                            action = CompanyStartupAction::GoCreateCompany;
-                        }
-                        ui.add_space(8.0);
+                        if !state.hide_dev_shortcuts {
+                            if action_card_btn(
+                                ui,
+                                pal,
+                                "Create a New Company (7 Editions)",
+                                "Provision a clean encrypted Urðarbrunnr file for your industry",
+                                pal.green,
+                            ) {
+                                action = CompanyStartupAction::GoCreateCompany;
+                            }
+                            ui.add_space(8.0);
 
-                        if action_card_btn(
-                            ui,
-                            pal,
-                            "Open a Sample File (Demo)",
-                            "Explore invoices, inventory, print & reports without modifying disk files",
-                            pal.navy_header,
-                        ) {
-                            let entry = RecentCompanyEntry {
-                                company_name: "Northwind Wholesale Supply (Sample)".into(),
-                                file_path: "demo://standalone".into(),
-                                kind: CompanyFileKind::StandaloneDemo,
-                                edition: "Manufacturing & Wholesale".into(),
-                                last_opened_at: "Sample".into(),
-                                multi_user_mode: false,
-                                saved_username: Some("Admin".into()),
-                                save_login_enabled: false,
-                                sealed_password_b64: None,
-                            };
-                            state.open_login_dialog(entry, startup);
-                        }
-                        ui.add_space(8.0);
+                            if action_card_btn(
+                                ui,
+                                pal,
+                                "Open a Sample File (Demo)",
+                                "Explore invoices, inventory, print & reports without modifying disk files",
+                                pal.navy_header,
+                            ) {
+                                let entry = RecentCompanyEntry {
+                                    company_name: "Northwind Wholesale Supply (Sample)".into(),
+                                    file_path: "demo://standalone".into(),
+                                    kind: CompanyFileKind::StandaloneDemo,
+                                    edition: "Manufacturing & Wholesale".into(),
+                                    last_opened_at: "Sample".into(),
+                                    multi_user_mode: false,
+                                    saved_username: Some("Admin".into()),
+                                    save_login_enabled: false,
+                                    sealed_password_b64: None,
+                                };
+                                state.open_login_dialog(entry, startup);
+                            }
+                            ui.add_space(8.0);
 
-                        if action_card_btn(
-                            ui,
-                            pal,
-                            "Connect to Multi-User DB Server",
-                            "View Urðarbrunnr TCP/Named Pipe status & RDS sessions",
-                            pal.navy_sidebar,
-                        ) {
-                            action = CompanyStartupAction::GoServerAudit;
+                            if action_card_btn(
+                                ui,
+                                pal,
+                                "Connect to Multi-User DB Server",
+                                "View Urðarbrunnr TCP/Named Pipe status & RDS sessions",
+                                pal.navy_sidebar,
+                            ) {
+                                action = CompanyStartupAction::GoServerAudit;
+                            }
                         }
 
                         ui.add_space(12.0);
@@ -789,7 +807,9 @@ pub fn render_company_startup(
                     {
                         submit_login = true;
                     }
-                    if state.pending_entry.kind == CompanyFileKind::QuickBooksQbw {
+                    if !state.hide_dev_shortcuts
+                        && state.pending_entry.kind == CompanyFileKind::QuickBooksQbw
+                    {
                         if ui
                             .add(
                                 egui::Button::new(
@@ -806,17 +826,20 @@ pub fn render_company_startup(
                         }
                     }
                     if ui.button("Cancel").clicked() {
+                        state.login_password.clear();
                         state.login_modal_open = false;
                     }
                 });
             });
 
         if !is_open {
+            state.login_password.clear();
             state.login_modal_open = false;
         }
         if submit_inspect_ro {
             match startup.inspect_qbw_readonly(&state.pending_entry.file_path) {
                 Ok(res) => {
+                    state.login_password.clear();
                     state.status_msg = res.message.clone();
                     state.status_ok = true;
                     state.login_modal_open = false;
@@ -837,6 +860,7 @@ pub fn render_company_startup(
                 state.multi_user_mode,
             ) {
                 Ok(res) => {
+                    state.login_password.clear();
                     state.status_msg = res.message.clone();
                     state.status_ok = true;
                     state.login_modal_open = false;

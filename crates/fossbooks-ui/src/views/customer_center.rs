@@ -1,12 +1,12 @@
-use crate::client::{AppSnapshot, BackendBridge};
+use crate::client::{AppSnapshot, BackendBridge, CUSTOMERS_PAGE};
 use crate::icons::{paint_icon, QbIcon};
 use crate::theme::QbPalette;
 use crate::views::OpenTab;
 use egui::{CornerRadius, RichText, Sense, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 use fossbooks_core::{
-    Address, Customer, HandoffStatus, Money, ReceivePayment, SharedRecordKind, SharedRecordRef,
-    TxnHeader, TxnKind,
+    AccountType, Address, Customer, HandoffStatus, Money, ReceivePayment, SharedRecordKind,
+    SharedRecordRef, TxnHeader, TxnKind,
 };
 use fossbooks_proto::RpcRequest;
 
@@ -234,7 +234,13 @@ pub fn render_customer_center(
                                 .customers
                                 .iter()
                                 .filter(|c| !state.active_only || c.is_active)
-                                .filter(|c| q.is_empty() || c.name.to_ascii_lowercase().contains(&q))
+                                .filter(|c| {
+                                    q.is_empty()
+                                        || c.name.to_ascii_lowercase().contains(&q)
+                                        || c.company_name.to_ascii_lowercase().contains(&q)
+                                        || c.phone.to_ascii_lowercase().contains(&q)
+                                        || c.email.to_ascii_lowercase().contains(&q)
+                                })
                                 .collect();
 
                             TableBuilder::new(ui)
@@ -373,8 +379,12 @@ pub fn render_customer_center(
                                 ui.add_space(16.0);
                                 ui.label("Show:");
                                 let filter_labels = ["All Transactions", "Invoices", "Sales Orders", "Payments"];
+                                let sel_lbl = filter_labels
+                                    .get(state.txn_filter)
+                                    .copied()
+                                    .unwrap_or("All Transactions");
                                 egui::ComboBox::from_id_salt("cc_txn_filter")
-                                    .selected_text(filter_labels[state.txn_filter])
+                                    .selected_text(sel_lbl)
                                     .width(135.0)
                                     .show_ui(ui, |ui| {
                                         for (idx, lbl) in filter_labels.iter().enumerate() {
@@ -487,41 +497,57 @@ pub fn render_customer_center(
                             .clicked()
                         {
                             if let Ok(amt) = Money::from_str_dollars(&state.payment_amount) {
-                                let now = chrono::Utc::now();
-                                let pmt = ReceivePayment {
-                                    header: TxnHeader {
-                                        txn_id: String::new(),
-                                        edit_sequence: 0,
-                                        kind: TxnKind::ReceivePayment,
-                                        ref_number: state.payment_ref.clone(),
-                                        txn_date: now.date_naive(),
-                                        due_date: None,
-                                        ship_date: None,
-                                        entity_id: c.list_id.clone(),
-                                        entity_name: c.name.clone(),
-                                        account_id: "acct-undeposited".into(),
-                                        class_name: String::new(),
-                                        po_number: String::new(),
-                                        terms_name: String::new(),
-                                        sales_rep: c.sales_rep.clone(),
-                                        ship_via: String::new(),
-                                        fob: String::new(),
-                                        memo: "Customer Payment".into(),
-                                        created_at: now,
-                                        updated_at: now,
-                                        is_closed: true,
-                                    },
-                                    payment_method: "Check".into(),
-                                    deposit_to_account_id: "acct-undeposited".into(),
-                                    total_amount: amt,
-                                    applied: vec![],
-                                    unused_credit: Money::ZERO,
-                                };
-                                bridge.send(RpcRequest::PostReceivePayment(pmt));
-                                bridge.send(RpcRequest::ListCustomers(Default::default()));
-                                bridge.send(RpcRequest::ListAccounts);
-                                bridge.send(RpcRequest::GetCustomerTxns { customer_id: c.list_id.clone() });
-                                state.payment_modal_open = false;
+                                if amt.cents() > 0 {
+                                    let deposit_acct_id = snap
+                                        .accounts
+                                        .iter()
+                                        .find(|a| {
+                                            a.list_id == "acct-undeposited"
+                                                || a.name.to_ascii_lowercase().contains("undeposited")
+                                        })
+                                        .or_else(|| {
+                                            snap.accounts
+                                                .iter()
+                                                .find(|a| a.account_type == AccountType::Bank)
+                                        })
+                                        .map(|a| a.list_id.clone())
+                                        .unwrap_or_else(|| "acct-undeposited".into());
+                                    let now = chrono::Utc::now();
+                                    let pmt = ReceivePayment {
+                                        header: TxnHeader {
+                                            txn_id: String::new(),
+                                            edit_sequence: 0,
+                                            kind: TxnKind::ReceivePayment,
+                                            ref_number: state.payment_ref.clone(),
+                                            txn_date: now.date_naive(),
+                                            due_date: None,
+                                            ship_date: None,
+                                            entity_id: c.list_id.clone(),
+                                            entity_name: c.name.clone(),
+                                            account_id: deposit_acct_id.clone(),
+                                            class_name: String::new(),
+                                            po_number: String::new(),
+                                            terms_name: String::new(),
+                                            sales_rep: c.sales_rep.clone(),
+                                            ship_via: String::new(),
+                                            fob: String::new(),
+                                            memo: "Customer Payment".into(),
+                                            created_at: now,
+                                            updated_at: now,
+                                            is_closed: true,
+                                        },
+                                        payment_method: "Check".into(),
+                                        deposit_to_account_id: deposit_acct_id,
+                                        total_amount: amt,
+                                        applied: vec![],
+                                        unused_credit: Money::ZERO,
+                                    };
+                                    bridge.send(RpcRequest::PostReceivePayment(pmt));
+                                    bridge.send(RpcRequest::ListCustomers(CUSTOMERS_PAGE));
+                                    bridge.send(RpcRequest::ListAccounts);
+                                    bridge.send(RpcRequest::GetCustomerTxns { customer_id: c.list_id.clone() });
+                                    state.payment_modal_open = false;
+                                }
                             }
                         }
                         if ui.button("Cancel").clicked() {
@@ -602,7 +628,7 @@ pub fn render_customer_center(
                         }
                         cust.credit_limit = Money::from_str_dollars(&state.edit_credit_limit).unwrap_or(Money::ZERO);
                         bridge.send(RpcRequest::SaveCustomer(cust));
-                        bridge.send(RpcRequest::ListCustomers(Default::default()));
+                        bridge.send(RpcRequest::ListCustomers(CUSTOMERS_PAGE));
                         state.edit_modal_open = false;
                     }
                     if ui.button("Cancel").clicked() {

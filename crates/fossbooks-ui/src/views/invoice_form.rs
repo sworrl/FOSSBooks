@@ -1,12 +1,12 @@
-use crate::client::{AppSnapshot, BackendBridge};
+use crate::client::{AppSnapshot, BackendBridge, CUSTOMERS_PAGE, ITEMS_PAGE, TXNS_PAGE};
 use crate::icons::{paint_icon, QbIcon};
 use crate::theme::QbPalette;
 use chrono::{Duration, NaiveDate, Utc};
 use egui::{Align2, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 use fossbooks_core::{
-    Address, Customer, HandoffStatus, Invoice, LineItem, Money, SharedRecordKind, SharedRecordRef,
-    TxnHeader, TxnKind,
+    AccountType, Address, Customer, HandoffStatus, Invoice, LineItem, Money, SharedRecordKind,
+    SharedRecordRef, TxnHeader, TxnKind,
 };
 use fossbooks_proto::RpcRequest;
 
@@ -33,7 +33,7 @@ impl Default for DraftLine {
             uom: "case".into(),
             rate: "0.00".into(),
             lot_number: String::new(),
-            site_name: "Main Warehouse Cooler 1".into(),
+            site_name: String::new(),
             taxable: false,
         }
     }
@@ -42,6 +42,9 @@ impl Default for DraftLine {
 pub struct InvoiceFormState {
     pub ribbon_tab: usize,
     pub cursor_idx: Option<usize>,
+    pub editing_txn_id: String,
+    pub editing_edit_sequence: u64,
+    pub editing_applied_payments: Money,
     pub customer_id: String,
     pub customer_name: String,
     pub class_name: String,
@@ -71,6 +74,9 @@ impl Default for InvoiceFormState {
         Self {
             ribbon_tab: 0,
             cursor_idx: None,
+            editing_txn_id: String::new(),
+            editing_edit_sequence: 0,
+            editing_applied_payments: Money::ZERO,
             customer_id: String::new(),
             customer_name: String::new(),
             class_name: "Wholesale".into(),
@@ -81,10 +87,10 @@ impl Default for InvoiceFormState {
             ship_to: String::new(),
             po_number: String::new(),
             terms_name: "Net 14".into(),
-            sales_rep: "JM".into(),
+            sales_rep: String::new(),
             ship_date_str: today,
-            via: "Company Fleet".into(),
-            fob: "Pittsburgh".into(),
+            via: String::new(),
+            fob: String::new(),
             memo: String::new(),
             customer_message: "Thank you for your business.".into(),
             print_later: false,
@@ -112,6 +118,9 @@ impl InvoiceFormState {
 
     pub fn load_existing(&mut self, inv: &Invoice, idx: usize) {
         self.cursor_idx = Some(idx);
+        self.editing_txn_id = inv.header.txn_id.clone();
+        self.editing_edit_sequence = inv.header.edit_sequence;
+        self.editing_applied_payments = inv.applied_payments;
         self.customer_id = inv.header.entity_id.clone();
         self.customer_name = inv.header.entity_name.clone();
         self.class_name = inv.header.class_name.clone();
@@ -163,6 +172,21 @@ impl InvoiceFormState {
     }
 
     pub fn build_invoice(&self) -> Invoice {
+        self.build_invoice_inner("acct-ar".into(), parse_terms_due_days(&self.terms_name, &[]))
+    }
+
+    pub fn build_invoice_with_snap(&self, snap: &AppSnapshot) -> Invoice {
+        let ar_acct_id = snap
+            .accounts
+            .iter()
+            .find(|a| a.account_type == AccountType::AccountsReceivable)
+            .map(|a| a.list_id.clone())
+            .unwrap_or_else(|| "acct-ar".into());
+        let due_days = parse_terms_due_days(&self.terms_name, &snap.terms);
+        self.build_invoice_inner(ar_acct_id, due_days)
+    }
+
+    fn build_invoice_inner(&self, ar_acct_id: String, due_days: i64) -> Invoice {
         let txn_date = NaiveDate::parse_from_str(self.date_str.trim(), "%Y-%m-%d")
             .unwrap_or_else(|_| Utc::now().date_naive());
         let ship_date = NaiveDate::parse_from_str(self.ship_date_str.trim(), "%Y-%m-%d").ok();
@@ -179,7 +203,7 @@ impl InvoiceFormState {
             let q = parse_qty_millis(&dl.qty);
             let r = Money::from_str_dollars(&dl.rate).unwrap_or(Money::ZERO);
             let a = r.mul_qty_millis(q).unwrap_or(Money::ZERO);
-            sub += a.cents();
+            sub = sub.saturating_add(a.cents());
             built_lines.push(LineItem {
                 line_id: format!("l-{}", i + 1),
                 item_id: dl.item_id.clone(),
@@ -198,18 +222,20 @@ impl InvoiceFormState {
         }
 
         let now = Utc::now();
+        let applied = self.editing_applied_payments;
+        let bal = Money(sub.saturating_sub(applied.cents()).max(0));
         Invoice {
             header: TxnHeader {
-                txn_id: String::new(),
-                edit_sequence: 0,
+                txn_id: self.editing_txn_id.clone(),
+                edit_sequence: self.editing_edit_sequence,
                 kind: TxnKind::Invoice,
                 ref_number: self.invoice_no.clone(),
                 txn_date,
-                due_date: Some(txn_date + Duration::days(14)),
+                due_date: Some(txn_date + Duration::days(due_days.max(0))),
                 ship_date,
                 entity_id: self.customer_id.clone(),
                 entity_name: self.customer_name.clone(),
-                account_id: "acct-ar".into(),
+                account_id: ar_acct_id,
                 class_name: self.class_name.clone(),
                 po_number: self.po_number.clone(),
                 terms_name: self.terms_name.clone(),
@@ -219,7 +245,7 @@ impl InvoiceFormState {
                 memo: self.memo.clone(),
                 created_at: now,
                 updated_at: now,
-                is_closed: false,
+                is_closed: bal.cents() == 0 && sub > 0,
             },
             bill_address: Address {
                 addr1: self.bill_to.clone(),
@@ -235,12 +261,31 @@ impl InvoiceFormState {
             tax_rate_bps: 0,
             tax_amount: Money::ZERO,
             total: Money(sub),
-            applied_payments: Money::ZERO,
-            balance_remaining: Money(sub),
+            applied_payments: applied,
+            balance_remaining: bal,
             customer_message: self.customer_message.clone(),
             source_sales_order_id: self.source_sales_order_id.clone(),
         }
     }
+}
+
+fn parse_terms_due_days(terms_name: &str, terms: &[fossbooks_core::Terms]) -> i64 {
+    if let Some(t) = terms
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(terms_name.trim()))
+    {
+        return t.net_days as i64;
+    }
+    let lower = terms_name.trim().to_ascii_lowercase();
+    if lower.contains("due on receipt") || lower.contains("cod") || lower.contains("cash") {
+        return 0;
+    }
+    if let Some(rest) = lower.strip_prefix("net ") {
+        if let Ok(days) = rest.trim().parse::<i64>() {
+            return days.clamp(0, 365);
+        }
+    }
+    14
 }
 
 fn parse_qty_millis(s: &str) -> i64 {
@@ -316,6 +361,14 @@ pub fn render_invoice_form(
 ) -> InvoiceAction {
     let mut act = InvoiceAction::None;
 
+    if let Some(i) = state.cursor_idx {
+        if snap.invoices.is_empty() {
+            state.cursor_idx = None;
+        } else if i >= snap.invoices.len() {
+            state.cursor_idx = Some(snap.invoices.len() - 1);
+        }
+    }
+
     if state.customer_id.is_empty() {
         if let Some(c) = snap.customers.first() {
             state.load_customer(c);
@@ -369,35 +422,39 @@ pub fn render_invoice_form(
                         if ribbon_btn(ui, QbIcon::ChevronPrev, "Previous", pal).clicked() && !snap.invoices.is_empty() {
                             let next_i = match state.cursor_idx {
                                 None => 0,
-                                Some(i) => (i + 1).min(snap.invoices.len() - 1),
+                                Some(i) => (i + 1).min(snap.invoices.len().saturating_sub(1)),
                             };
-                            let inv = snap.invoices[next_i].clone();
-                            state.load_existing(&inv, next_i);
-                            act = InvoiceAction::RequestInvoiceDetail {
-                                ref_number: inv.header.ref_number,
-                                txn_id: Some(inv.header.txn_id),
-                            };
+                            if let Some(inv) = snap.invoices.get(next_i).cloned() {
+                                state.load_existing(&inv, next_i);
+                                act = InvoiceAction::RequestInvoiceDetail {
+                                    ref_number: inv.header.ref_number,
+                                    txn_id: Some(inv.header.txn_id),
+                                };
+                            }
                         }
                         if ribbon_btn(ui, QbIcon::ChevronNext, "Next", pal).clicked() && !snap.invoices.is_empty() {
                             match state.cursor_idx {
                                 Some(i) if i > 0 => {
-                                    let inv = snap.invoices[i - 1].clone();
-                                    state.load_existing(&inv, i - 1);
-                                    act = InvoiceAction::RequestInvoiceDetail {
-                                        ref_number: inv.header.ref_number,
-                                        txn_id: Some(inv.header.txn_id),
-                                    };
+                                    let prev_i = (i - 1).min(snap.invoices.len().saturating_sub(1));
+                                    if let Some(inv) = snap.invoices.get(prev_i).cloned() {
+                                        state.load_existing(&inv, prev_i);
+                                        act = InvoiceAction::RequestInvoiceDetail {
+                                            ref_number: inv.header.ref_number,
+                                            txn_id: Some(inv.header.txn_id),
+                                        };
+                                    }
                                 }
                                 Some(0) => {
                                     state.reset_new(snap);
                                 }
                                 _ => {
-                                    let inv = snap.invoices[0].clone();
-                                    state.load_existing(&inv, 0);
-                                    act = InvoiceAction::RequestInvoiceDetail {
-                                        ref_number: inv.header.ref_number,
-                                        txn_id: Some(inv.header.txn_id),
-                                    };
+                                    if let Some(inv) = snap.invoices.first().cloned() {
+                                        state.load_existing(&inv, 0);
+                                        act = InvoiceAction::RequestInvoiceDetail {
+                                            ref_number: inv.header.ref_number,
+                                            txn_id: Some(inv.header.txn_id),
+                                        };
+                                    }
                                 }
                             }
                         }
@@ -428,6 +485,10 @@ pub fn render_invoice_form(
                         }
                         if ribbon_btn(ui, QbIcon::Copy, "Create Copy", pal).clicked() {
                             state.cursor_idx = None;
+                            state.editing_txn_id.clear();
+                            state.editing_edit_sequence = 0;
+                            state.editing_applied_payments = Money::ZERO;
+                            state.source_sales_order_id = None;
                             state.invoice_no = format!("{}", 36649 + snap.invoices.len() + 1);
                         }
                         ui.separator();
@@ -831,18 +892,18 @@ pub fn render_invoice_form(
             });
 
             if req_save_close || req_save_new {
-                let inv = state.build_invoice();
+                let inv = state.build_invoice_with_snap(snap);
                 if state.customer_id.is_empty() || inv.lines.is_empty() || inv.total.cents() <= 0 {
                     state.validation_msg =
                         "Select a customer and enter at least one positive line item.".into();
                 } else {
                     bridge.send(RpcRequest::PostInvoice(inv));
-                    bridge.send(RpcRequest::ListInvoices(Default::default()));
-                    bridge.send(RpcRequest::ListCustomers(Default::default()));
+                    bridge.send(RpcRequest::ListInvoices(TXNS_PAGE));
+                    bridge.send(RpcRequest::ListCustomers(CUSTOMERS_PAGE));
                     bridge.send(RpcRequest::ListAccounts);
-                    bridge.send(RpcRequest::ListItems(Default::default()));
+                    bridge.send(RpcRequest::ListItems(ITEMS_PAGE));
                     bridge.send(RpcRequest::GetMetrics);
-                    bridge.send(RpcRequest::ListAuditEntries(Default::default()));
+                    bridge.send(RpcRequest::ListAuditEntries(TXNS_PAGE));
                     state.validation_msg.clear();
                     if req_save_new {
                         state.reset_new(snap);

@@ -445,7 +445,10 @@ pub fn paint_preview_page(
                     rgba,
                     cache_key,
                 } => {
-                    if *width_px > 0 && *height_px > 0 {
+                    let expected_len = (*width_px as usize)
+                        .saturating_mul(*height_px as usize)
+                        .saturating_mul(4);
+                    if *width_px > 0 && *height_px > 0 && rgba.len() == expected_len {
                         let tex = logo_textures.entry(*cache_key).or_insert_with(|| {
                             let img = ColorImage::from_rgba_unmultiplied(
                                 [*width_px as usize, *height_px as usize],

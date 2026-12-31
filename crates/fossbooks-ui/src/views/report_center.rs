@@ -53,6 +53,47 @@ pub fn render_report_center(
         bills: &snap.bills,
     };
     let report = generate_report(state.selected, &input);
+    let build_filtered_report =
+        |rep: &fossbooks_core::reports::ReportTable,
+         search: &str,
+         hide_zero: bool|
+         -> fossbooks_core::reports::ReportTable {
+            let q = search.trim().to_ascii_lowercase();
+            let right_cols: Vec<usize> = rep
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.align_right)
+                .map(|(i, _)| i)
+                .collect();
+            let rows = rep
+                .rows
+                .iter()
+                .filter(|r| {
+                    if r.is_section || r.is_total {
+                        return true;
+                    }
+                    if hide_zero && !right_cols.is_empty() {
+                        let all_zero = right_cols.iter().all(|&ci| {
+                            let cell = r.cells.get(ci).map(String::as_str).unwrap_or("").trim();
+                            cell.is_empty()
+                                || cell == "$0.00"
+                                || cell == "0.00"
+                                || cell == "0.0"
+                                || cell == "0"
+                        });
+                        if all_zero {
+                            return false;
+                        }
+                    }
+                    q.is_empty() || r.cells.iter().any(|c| c.to_ascii_lowercase().contains(&q))
+                })
+                .cloned()
+                .collect();
+            let mut out = rep.clone();
+            out.rows = rows;
+            out
+        };
 
     // Top Report Ribbon
     egui::Frame::NONE
@@ -75,17 +116,19 @@ pub fn render_report_center(
 
                 ui.add_space(8.0);
                 if ui.button("Print / PDF Preview...").clicked() {
-                    let doc = build_report_doc_branded(branding, &report);
+                    let filtered = build_filtered_report(&report, &state.search, state.hide_zero_rows);
+                    let doc = build_report_doc_branded(branding, &filtered);
                     act = ReportAction::PrintPreview(doc);
                 }
                 if ui
                     .add(egui::Button::new(RichText::new("Export CSV").color(pal.on_accent)).fill(pal.green))
                     .clicked()
                 {
+                    let filtered = build_filtered_report(&report, &state.search, state.hide_zero_rows);
                     let fname = format!("{}.csv", report.qb_id.to_ascii_lowercase());
                     act = ReportAction::ExportCsv {
                         filename: fname,
-                        csv: report.to_csv(),
+                        csv: filtered.to_csv(),
                     };
                 }
                 if ui.button("Refresh Data").clicked() {
@@ -180,23 +223,8 @@ pub fn render_report_center(
                             });
                         });
 
-                    let q = state.search.trim().to_ascii_lowercase();
-                    let filtered_rows: Vec<_> = report
-                        .rows
-                        .iter()
-                        .filter(|r| {
-                            if r.is_section || r.is_total {
-                                return true;
-                            }
-                            if state.hide_zero_rows
-                                && r.cells.last().map(|s| s == "$0.00" || s == "0.00").unwrap_or(false)
-                            {
-                                return false;
-                            }
-                            q.is_empty()
-                                || r.cells.iter().any(|c| c.to_ascii_lowercase().contains(&q))
-                        })
-                        .collect();
+                    let filtered_table = build_filtered_report(&report, &state.search, state.hide_zero_rows);
+                    let filtered_rows: Vec<_> = filtered_table.rows.iter().collect();
 
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::same(8))

@@ -39,16 +39,25 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 fn resolve_fbw_key_dir(fbw_path: &Path) -> PathBuf {
     let parent = fbw_path.parent().unwrap_or_else(|| Path::new("."));
     let sibling_keys = parent.join("keys");
-    if sibling_keys.join("urd-master.key").exists() {
+    if sibling_keys.join(fossbooks_urd::SEALED_FILE_NAME).exists()
+        || sibling_keys.join("urd-master.key").exists()
+    {
         return sibling_keys;
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let app_keys = Path::new(&local).join("FOSSBooks").join("keys");
-        if app_keys.join("urd-master.key").exists() {
+        if app_keys.join(fossbooks_urd::SEALED_FILE_NAME).exists()
+            || app_keys.join("urd-master.key").exists()
+        {
             return app_keys;
         }
     }
     sibling_keys
+}
+
+fn strip_tcp_prefix(addr: &str) -> &str {
+    let t = addr.trim();
+    t.strip_prefix("tcp://").unwrap_or(t)
 }
 
 fn open_verified_fbw(fbw_path: &Path) -> Result<(UrdStore, PathBuf), String> {
@@ -84,14 +93,18 @@ pub struct StartupDefaults {
 #[derive(Default)]
 pub struct NativeStartupHandle {
     defaults: StartupDefaults,
+    last_auth_creds: Mutex<Option<(String, String)>>,
 }
 
 impl NativeStartupHandle {
     pub fn with_defaults(defaults: StartupDefaults) -> Self {
-        Self { defaults }
+        Self {
+            defaults,
+            last_auth_creds: Mutex::new(None),
+        }
     }
 
-    fn resolve_piparr_candidates(&self, qbw_probe: Option<&QbwHeaderProbe>) -> Vec<String> {
+    fn resolve_piparr_candidates(&self, _qbw_probe: Option<&QbwHeaderProbe>) -> Vec<String> {
         let mut cands = Vec::new();
         let add = |list: &mut Vec<String>, url: String| {
             let trimmed = url.trim().trim_end_matches('/').to_string();
@@ -101,12 +114,6 @@ impl NativeStartupHandle {
         };
         if !self.defaults.piparr_url.trim().is_empty() {
             add(&mut cands, self.defaults.piparr_url.clone());
-        }
-        if let Some(p) = qbw_probe {
-            let nd_ip = p.nd_server_ip.trim();
-            if !nd_ip.is_empty() {
-                add(&mut cands, format!("http://{nd_ip}:8443"));
-            }
         }
         add(&mut cands, "http://127.0.0.1:8443".into());
         cands
@@ -260,21 +267,40 @@ impl StartupHandle for NativeStartupHandle {
         let (qbw_probe, edition) = match kind {
             CompanyFileKind::QuickBooksQbw => {
                 let p = Path::new(path_trimmed);
+                let urd_target = strip_tcp_prefix(&self.defaults.urd_server);
+                let mut authed = None;
                 if p.exists() {
-                    let probe = probe_qbw_file(p)?;
-                    let login = verify_qbw_user_login(p, user, password)?;
-                    if !login.company_name.trim().is_empty()
-                        && self.defaults.company_display_name.trim().is_empty()
-                    {
-                        company_name = login.company_name;
-                    } else if !self.defaults.company_display_name.trim().is_empty() {
-                        company_name = self.defaults.company_display_name.trim().to_string();
+                    if let Ok(probe) = probe_qbw_file(p) {
+                        match verify_qbw_user_login(p, user, password) {
+                            Ok(login) => {
+                                if !login.company_name.trim().is_empty()
+                                    && self.defaults.company_display_name.trim().is_empty()
+                                {
+                                    company_name = login.company_name;
+                                } else if !self.defaults.company_display_name.trim().is_empty() {
+                                    company_name = self.defaults.company_display_name.trim().to_string();
+                                }
+                                qbw_login_note = Some(login.note);
+                                authed = Some((Some(probe), login.edition));
+                            }
+                            Err(e) => {
+                                // Only return immediately on explicit credential failure; fall through to urd_server if unreadable.
+                                if urd_target.is_empty()
+                                    || e.contains("Invalid password")
+                                    || e.contains("not found in")
+                                    || e.contains("requires a password")
+                                {
+                                    return Err(e);
+                                }
+                            }
+                        }
                     }
-                    qbw_login_note = Some(login.note);
-                    (Some(probe), login.edition)
-                } else if !self.defaults.urd_server.trim().is_empty() {
+                }
+                if let Some(pair) = authed {
+                    pair
+                } else if !urd_target.is_empty() {
                     match crate::piparr_live::call_tcp_rpc(
-                        self.defaults.urd_server.trim(),
+                        urd_target,
                         user,
                         RpcRequest::AuthenticateUser {
                             username: user.to_string(),
@@ -286,10 +312,8 @@ impl StartupHandle for NativeStartupHandle {
                                 company_name = self.defaults.company_display_name.trim().to_string();
                             }
                             qbw_login_note = Some(format!(
-                                "Authenticated '{}' ({}) via {} (synced QB ISYSUSER SHA-256)",
-                                acct.username,
-                                acct.role,
-                                self.defaults.urd_server.trim()
+                                "Authenticated '{}' ({}) via {} ({})",
+                                acct.username, acct.role, urd_target, acct.auth_origin
                             ));
                             (None, "Live QB + Urðarbrunnr Hybrid".to_string())
                         }
@@ -299,8 +323,7 @@ impl StartupHandle for NativeStartupHandle {
                         _ => {
                             return Err(format!(
                                 "Company file '{}' is not directly reachable and auth server '{}' did not respond.",
-                                path_trimmed,
-                                self.defaults.urd_server.trim()
+                                path_trimmed, urd_target
                             ));
                         }
                     }
@@ -334,12 +357,14 @@ impl StartupHandle for NativeStartupHandle {
                 }
             }
             CompanyFileKind::LanServer => {
-                if !self.defaults.urd_server.trim().is_empty() || path_trimmed.contains(':') {
-                    let target = if path_trimmed.contains(':') {
-                        path_trimmed
-                    } else {
-                        self.defaults.urd_server.trim()
-                    };
+                let clean_path = strip_tcp_prefix(path_trimmed);
+                let clean_def = strip_tcp_prefix(&self.defaults.urd_server);
+                let target = if clean_path.contains(':') {
+                    clean_path
+                } else {
+                    clean_def
+                };
+                if !target.is_empty() {
                     match crate::piparr_live::call_tcp_rpc(
                         target,
                         user,
@@ -400,6 +425,9 @@ impl StartupHandle for NativeStartupHandle {
             (None, _) => format!("Signed in to '{company_name}' as {user}"),
         };
 
+        *self.last_auth_creds.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((user.to_string(), password.to_string()));
+
         Ok(CompanyOpenResult {
             company_name,
             file_path: path_trimmed.to_string(),
@@ -412,6 +440,7 @@ impl StartupHandle for NativeStartupHandle {
     }
 
     fn inspect_qbw_readonly(&self, file_path: &str) -> Result<CompanyOpenResult, String> {
+        *self.last_auth_creds.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let path_trimmed = file_path.trim();
         if path_trimmed.is_empty() {
             return Err("Select a .qbw file first.".into());
@@ -465,32 +494,40 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
 
     fn open_company_bridge(&self, res: &CompanyOpenResult) -> Option<Box<dyn BackendBridge>> {
+        let auth_creds = self
+            .last_auth_creds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         match res.kind {
             CompanyFileKind::UrdFbw => {
                 if res.multi_user_mode {
                     #[cfg(windows)]
                     {
-                        if let Some(b) = crate::try_connect_bridge(
+                        if let Some(b) = crate::try_connect_bridge_authenticated(
                             crate::Endpoint::NamedPipe(crate::DEFAULT_PIPE.to_string()),
                             ClientTransportKind::RdsNamedPipe,
+                            auth_creds.clone(),
                         ) {
                             return Some(Box::new(b) as Box<dyn BackendBridge>);
                         }
                         if spawn_db_server_for_fbw(&res.file_path, true).is_ok() {
                             for _ in 0..20 {
                                 std::thread::sleep(std::time::Duration::from_millis(150));
-                                if let Some(b) = crate::try_connect_bridge(
+                                if let Some(b) = crate::try_connect_bridge_authenticated(
                                     crate::Endpoint::NamedPipe(crate::DEFAULT_PIPE.to_string()),
                                     ClientTransportKind::RdsNamedPipe,
+                                    auth_creds.clone(),
                                 ) {
                                     return Some(Box::new(b) as Box<dyn BackendBridge>);
                                 }
                             }
                         }
                     }
-                    if let Some(b) = crate::try_connect_bridge(
+                    if let Some(b) = crate::try_connect_bridge_authenticated(
                         crate::Endpoint::Tcp(crate::DEFAULT_TCP.to_string()),
                         ClientTransportKind::LanTcp,
+                        auth_creds,
                     ) {
                         return Some(Box::new(b) as Box<dyn BackendBridge>);
                     }
@@ -501,13 +538,24 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             }
             CompanyFileKind::QuickBooksQbw => {
                 let qbw_path_obj = Path::new(&res.file_path);
+                let is_ro_inspector = res.signed_in_user == "Read-Only Inspector";
+                if is_ro_inspector {
+                    return if qbw_path_obj.exists() {
+                        Some(Box::new(QbwReadOnlyBridge::new(res.clone())) as Box<dyn BackendBridge>)
+                    } else {
+                        None
+                    };
+                }
+                let urd_target = strip_tcp_prefix(&self.defaults.urd_server).to_string();
                 let qbw_users = if qbw_path_obj.exists() {
                     fossbooks_urd::FastQbwStore::open_read_only(qbw_path_obj)
                         .ok()
                         .and_then(|fast| {
-                            fast.scan_catalog_single_pass(Some(1_500))
-                                .ok()
-                                .map(|cat| fast.read_isysuser_accounts(&cat))
+                            fast.scan_catalog_single_pass(Some(
+                                fossbooks_urd::qbw_native::DEFAULT_CATALOG_SCAN_PAGES,
+                            ))
+                            .ok()
+                            .map(|cat| fast.read_isysuser_accounts(&cat))
                         })
                         .unwrap_or_default()
                 } else {
@@ -516,9 +564,10 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 let ctx = crate::piparr_live::HybridCompanyContext {
                     company_name: res.company_name.clone(),
                     signed_in_user: res.signed_in_user.clone(),
+                    auth_password: auth_creds.as_ref().map(|(_, p)| p.clone()),
                     qbw_file_path: res.file_path.clone(),
                     qbw_users,
-                    shared_urd_tcp: self.defaults.urd_server.trim().to_string(),
+                    shared_urd_tcp: urd_target.clone(),
                 };
                 for url in self.resolve_piparr_candidates(res.qbw_probe.as_ref()) {
                     if let Some(live) = crate::piparr_live::PiparrLiveBridge::try_connect_for_company(
@@ -529,14 +578,19 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                         return Some(Box::new(live) as Box<dyn BackendBridge>);
                     }
                 }
+                // On LAN workstations where Piparr :8443 is localhost-only on the RDS host,
+                // connect directly to the authenticated shared fossbooks-db (which mirrors Piparr + URD).
+                if !urd_target.is_empty() {
+                    if let Some(b) = crate::try_connect_bridge_authenticated(
+                        crate::Endpoint::Tcp(urd_target),
+                        ClientTransportKind::LanTcp,
+                        auth_creds,
+                    ) {
+                        return Some(Box::new(b) as Box<dyn BackendBridge>);
+                    }
+                }
                 if qbw_path_obj.exists() {
                     Some(Box::new(QbwReadOnlyBridge::new(res.clone())) as Box<dyn BackendBridge>)
-                } else if !self.defaults.urd_server.trim().is_empty() {
-                    crate::try_connect_bridge(
-                        crate::Endpoint::Tcp(self.defaults.urd_server.trim().to_string()),
-                        ClientTransportKind::LanTcp,
-                    )
-                    .map(|b| Box::new(b) as Box<dyn BackendBridge>)
                 } else {
                     None
                 }
@@ -545,12 +599,14 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 Some(Box::new(LocalDemoBridge::default()) as Box<dyn BackendBridge>)
             }
             CompanyFileKind::LanServer => {
+                let clean_target = strip_tcp_prefix(&res.file_path).to_string();
                 let ctx = crate::piparr_live::HybridCompanyContext {
                     company_name: res.company_name.clone(),
                     signed_in_user: res.signed_in_user.clone(),
+                    auth_password: auth_creds.as_ref().map(|(_, p)| p.clone()),
                     qbw_file_path: String::new(),
                     qbw_users: Vec::new(),
-                    shared_urd_tcp: res.file_path.clone(),
+                    shared_urd_tcp: clean_target.clone(),
                 };
                 for url in self.resolve_piparr_candidates(None) {
                     if let Some(live) = crate::piparr_live::PiparrLiveBridge::try_connect_for_company(
@@ -561,9 +617,10 @@ if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                         return Some(Box::new(live) as Box<dyn BackendBridge>);
                     }
                 }
-                crate::try_connect_bridge(
-                    crate::Endpoint::Tcp(res.file_path.clone()),
+                crate::try_connect_bridge_authenticated(
+                    crate::Endpoint::Tcp(clean_target),
                     ClientTransportKind::LanTcp,
+                    auth_creds,
                 )
                 .map(|b| Box::new(b) as Box<dyn BackendBridge>)
             }
@@ -1272,6 +1329,7 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
     bridge.send(RpcRequest::ListCustomers(fossbooks_core::PageRequest { offset: 0, limit: 2500 }));
     bridge.send(RpcRequest::ListVendors(fossbooks_core::PageRequest { offset: 0, limit: 1500 }));
     bridge.send(RpcRequest::ListItems(fossbooks_core::PageRequest { offset: 0, limit: 1500 }));
+    bridge.send(RpcRequest::ListInvoices(fossbooks_core::PageRequest { offset: 0, limit: 500 }));
     bridge.send(RpcRequest::ListLookups);
     bridge.send(RpcRequest::ListDirectoryUsers);
     bridge.send(RpcRequest::ListCompanyUsers);
@@ -1289,6 +1347,7 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
     let mut custs_len: Option<usize> = None;
     let mut vends_len: Option<usize> = None;
     let mut items_len: Option<usize> = None;
+    let mut invoices_len: Option<usize> = None;
     let mut terms_len: Option<usize> = None;
     let mut users_len: Option<usize> = None;
     let mut company_users_len: Option<usize> = None;
@@ -1309,6 +1368,7 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
                 RpcResponse::Customers(p) => custs_len = Some(p.total),
                 RpcResponse::Vendors(p) => vends_len = Some(p.total),
                 RpcResponse::Items(p) => items_len = Some(p.total),
+                RpcResponse::Invoices(p) => invoices_len = Some(p.total),
                 RpcResponse::Lookups(l) => terms_len = Some(l.terms.len()),
                 RpcResponse::DirectoryUsers { users, .. } => users_len = Some(users.len()),
                 RpcResponse::CompanyUsers(u) => company_users_len = Some(u.len()),
@@ -1331,6 +1391,7 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
             && custs_len.is_some()
             && vends_len.is_some()
             && items_len.is_some()
+            && invoices_len.is_some()
             && terms_len.is_some()
             && users_len.is_some()
             && company_users_len.is_some()
@@ -1387,8 +1448,8 @@ pub fn maybe_run_open_file_test(args: &[String]) -> Option<i32> {
     }
 
     println!(
-        "[PASS] Bridge Metrics  | Company='{}' | Edition='{}' | Accounts={} | Customers={} | Vendors={} | Items={} | Invoices={} | POs={} | SOs={} | Terms={} | DirUsers={} | IsysUsers={} | AuditRows={} | IntegrityOK={} | VerifyDataOK={}",
-        m.company_name, m.edition, accts, custs, vends, items, m.invoice_count, m.purchase_order_count, m.sales_order_count, terms, users, company_users, audits, cok, vok
+        "[PASS] Bridge Metrics  | Company='{}' | Edition='{}' | Accounts={} | Customers={} | Vendors={} | Items={} | Invoices={}/{} | POs={} | SOs={} | Terms={} | DirUsers={} | IsysUsers={} | AuditRows={} | IntegrityOK={} | VerifyDataOK={}",
+        m.company_name, m.edition, accts, custs, vends, items, invoices_len.unwrap_or(0), m.invoice_count, m.purchase_order_count, m.sales_order_count, terms, users, company_users, audits, cok, vok
     );
     println!(
         "[PASS] Provenance/Mode | Mode={:?} | Source={}",

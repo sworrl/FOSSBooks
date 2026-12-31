@@ -67,8 +67,10 @@ fn write_file_hot_swap(dest: &Path, bytes: &[u8]) -> Result<bool, String> {
             let bak = dest.with_file_name(backup_name);
             if dest.exists() {
                 if fs::rename(dest, &bak).is_ok() {
-                    fs::write(dest, bytes)
-                        .map_err(|e| format!("write {} after rename-aside: {e}", dest.display()))?;
+                    if let Err(e) = fs::write(dest, bytes) {
+                        let _ = fs::rename(&bak, dest);
+                        return Err(format!("write {} after rename-aside (rolled back): {e}", dest.display()));
+                    }
                     return Ok(true);
                 }
             }
@@ -175,20 +177,39 @@ fn install_fossbooks(opts: &InstallOptions) -> Result<Vec<String>, String> {
     }
 
     let uninstall_script = install_root.join("uninstall.ps1");
-    let uninstall_ps = format!(
-        r#"$ErrorActionPreference = 'SilentlyContinue'
-Get-Process fossbooks,fossbooks-db,fossbooks-launcher -ErrorAction SilentlyContinue | Stop-Process -Force
+    let data_dir_escaped = data_root.to_string_lossy().replace('\'', "''");
+    let uninstall_ps = if opts.all_users {
+        format!(
+            r#"$ErrorActionPreference = 'SilentlyContinue'
+$curSid = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+Get-Process fossbooks,fossbooks-db,fossbooks-launcher -ErrorAction SilentlyContinue | Where-Object {{ $_.SessionId -eq $curSid }} | Stop-Process -Force
+$pubDesk = [Environment]::GetFolderPath('CommonDesktopDirectory')
+$pubProg = [Environment]::GetFolderPath('CommonPrograms')
+Remove-Item (Join-Path $pubDesk 'FOSSBooks.lnk') -Force
+Remove-Item (Join-Path $pubProg 'FOSSBooks') -Recurse -Force
+Remove-ItemProperty -Path 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'FOSSBooksLauncher' -ErrorAction SilentlyContinue
+Remove-Item 'HKLM:\Software\Classes\.fbw' -Recurse -Force
+Remove-Item 'HKLM:\Software\Classes\FOSSBooks.CompanyFile' -Recurse -Force
+Remove-Item 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FOSSBooks' -Recurse -Force
+Write-Host 'FOSSBooks removed (All Users). Data preserved at: {data_dir_escaped}'
+"#
+        )
+    } else {
+        format!(
+            r#"$ErrorActionPreference = 'SilentlyContinue'
+$curSid = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+Get-Process fossbooks,fossbooks-db,fossbooks-launcher -ErrorAction SilentlyContinue | Where-Object {{ $_.SessionId -eq $curSid }} | Stop-Process -Force
 Remove-Item "$env:USERPROFILE\Desktop\FOSSBooks.lnk" -Force
 Remove-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\FOSSBooks" -Recurse -Force
 Remove-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\FOSSBooks Launcher.lnk" -Force
-Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "FOSSBooksLauncher" -ErrorAction SilentlyContinue
-Remove-Item "HKCU:\Software\Classes\.fbw" -Recurse -Force
-Remove-Item "HKCU:\Software\Classes\FOSSBooks.CompanyFile" -Recurse -Force
-Remove-Item "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FOSSBooks" -Recurse -Force
-Write-Host "FOSSBooks removed. Data preserved at: {}"
-"#,
-        data_root.display()
-    );
+Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'FOSSBooksLauncher' -ErrorAction SilentlyContinue
+Remove-Item 'HKCU:\Software\Classes\.fbw' -Recurse -Force
+Remove-Item 'HKCU:\Software\Classes\FOSSBooks.CompanyFile' -Recurse -Force
+Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FOSSBooks' -Recurse -Force
+Write-Host 'FOSSBooks removed. Data preserved at: {data_dir_escaped}'
+"#
+        )
+    };
     let _ = fs::write(&uninstall_script, uninstall_ps);
 
     #[cfg(windows)]
@@ -202,7 +223,13 @@ Write-Host "FOSSBooks removed. Data preserved at: {}"
 
     #[cfg(windows)]
     if opts.create_shortcuts {
-        create_shortcuts(&install_root, &data_root, opts.all_users)?;
+        create_shortcuts(
+            &install_root,
+            &data_root,
+            opts.all_users,
+            opts.install_desktop_client,
+            opts.install_db_server,
+        )?;
         logs.push(format!(
             "Created Desktop and Start Menu shortcuts ({})",
             if opts.all_users { "All Users" } else { "Current User" }
@@ -243,37 +270,38 @@ fn register_windows_keys(
     let hive = if all_users { "HKLM:" } else { "HKCU:" };
     let file_ico = install_root.join(r"icons\fossbooks-file.ico");
     let app_ico = install_root.join(r"icons\fossbooks.ico");
-    let script = format!(
-        r#"
+    let script = r#"
 $ErrorActionPreference = 'Stop'
-New-Item -Path '{hive}\Software\Classes\.fbw' -Force | Out-Null
-Set-ItemProperty -Path '{hive}\Software\Classes\.fbw' -Name '(Default)' -Value 'FOSSBooks.CompanyFile'
-New-Item -Path '{hive}\Software\Classes\FOSSBooks.CompanyFile' -Force | Out-Null
-Set-ItemProperty -Path '{hive}\Software\Classes\FOSSBooks.CompanyFile' -Name '(Default)' -Value 'FOSSBooks Company File'
-New-Item -Path '{hive}\Software\Classes\FOSSBooks.CompanyFile\DefaultIcon' -Force | Out-Null
-Set-ItemProperty -Path '{hive}\Software\Classes\FOSSBooks.CompanyFile\DefaultIcon' -Name '(Default)' -Value '{},0'
-New-Item -Path '{hive}\Software\Classes\FOSSBooks.CompanyFile\shell\open\command' -Force | Out-Null
-Set-ItemProperty -Path '{hive}\Software\Classes\FOSSBooks.CompanyFile\shell\open\command' -Name '(Default)' -Value '"{}" "%1"'
+$h = $env:FB_HIVE
+New-Item -Path "$h\Software\Classes\.fbw" -Force | Out-Null
+Set-ItemProperty -Path "$h\Software\Classes\.fbw" -Name '(Default)' -Value 'FOSSBooks.CompanyFile'
+New-Item -Path "$h\Software\Classes\FOSSBooks.CompanyFile" -Force | Out-Null
+Set-ItemProperty -Path "$h\Software\Classes\FOSSBooks.CompanyFile" -Name '(Default)' -Value 'FOSSBooks Company File'
+New-Item -Path "$h\Software\Classes\FOSSBooks.CompanyFile\DefaultIcon" -Force | Out-Null
+Set-ItemProperty -Path "$h\Software\Classes\FOSSBooks.CompanyFile\DefaultIcon" -Name '(Default)' -Value "$($env:FB_FILE_ICO),0"
+New-Item -Path "$h\Software\Classes\FOSSBooks.CompanyFile\shell\open\command" -Force | Out-Null
+Set-ItemProperty -Path "$h\Software\Classes\FOSSBooks.CompanyFile\shell\open\command" -Name '(Default)' -Value "`"$($env:FB_APP_EXE)`" `"%1`""
 
-$un = '{hive}\Software\Microsoft\Windows\CurrentVersion\Uninstall\FOSSBooks'
+$un = "$h\Software\Microsoft\Windows\CurrentVersion\Uninstall\FOSSBooks"
 New-Item -Path $un -Force | Out-Null
 Set-ItemProperty -Path $un -Name 'DisplayName' -Value 'FOSSBooks 27 Enterprise'
-Set-ItemProperty -Path $un -Name 'DisplayVersion' -Value '{FOSSBOOKS_VERSION}'
+Set-ItemProperty -Path $un -Name 'DisplayVersion' -Value $env:FB_VER
 Set-ItemProperty -Path $un -Name 'Publisher' -Value 'Falcon Technix'
-Set-ItemProperty -Path $un -Name 'DisplayIcon' -Value '{}'
-Set-ItemProperty -Path $un -Name 'InstallLocation' -Value '{}'
-Set-ItemProperty -Path $un -Name 'UninstallString' -Value 'powershell.exe -ExecutionPolicy Bypass -File "{}"'
+Set-ItemProperty -Path $un -Name 'DisplayIcon' -Value $env:FB_APP_ICO
+Set-ItemProperty -Path $un -Name 'InstallLocation' -Value $env:FB_INSTALL_ROOT
+Set-ItemProperty -Path $un -Name 'UninstallString' -Value "powershell.exe -ExecutionPolicy Bypass -File `"$($env:FB_UNINSTALL_PS)`""
 Set-ItemProperty -Path $un -Name 'NoModify' -Value 1 -Type DWord
 Set-ItemProperty -Path $un -Name 'NoRepair' -Value 1 -Type DWord
-"#,
-        file_ico.display(),
-        app_exe.display(),
-        app_ico.display(),
-        install_root.display(),
-        uninstall_ps.display()
-    );
+"#;
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .env("FB_HIVE", hive)
+        .env("FB_VER", FOSSBOOKS_VERSION)
+        .env("FB_FILE_ICO", file_ico.as_os_str())
+        .env("FB_APP_EXE", app_exe.as_os_str())
+        .env("FB_APP_ICO", app_ico.as_os_str())
+        .env("FB_INSTALL_ROOT", install_root.as_os_str())
+        .env("FB_UNINSTALL_PS", uninstall_ps.as_os_str())
         .output()
         .map_err(|e| format!("powershell reg: {e}"))?;
     if !out.status.success() {
@@ -283,7 +311,13 @@ Set-ItemProperty -Path $un -Name 'NoRepair' -Value 1 -Type DWord
 }
 
 #[cfg(windows)]
-fn create_shortcuts(install_root: &Path, data_root: &Path, all_users: bool) -> Result<(), String> {
+fn create_shortcuts(
+    install_root: &Path,
+    data_root: &Path,
+    all_users: bool,
+    install_desktop: bool,
+    install_db: bool,
+) -> Result<(), String> {
     let app_exe = install_root.join("fossbooks.exe");
     let db_exe = install_root.join("fossbooks-db.exe");
     let launcher_exe = install_root.join("fossbooks-launcher.exe");
@@ -291,56 +325,58 @@ fn create_shortcuts(install_root: &Path, data_root: &Path, all_users: bool) -> R
     let db_ico = install_root.join(r"icons\fossbooks-db.ico");
     let desk_folder = if all_users { "CommonDesktopDirectory" } else { "Desktop" };
     let prog_folder = if all_users { "CommonPrograms" } else { "Programs" };
-    let script = format!(
-        r#"
+    let script = r#"
 $ErrorActionPreference = 'Stop'
 $ws = New-Object -ComObject WScript.Shell
-$desk = Join-Path ([Environment]::GetFolderPath('{desk_folder}')) 'FOSSBooks.lnk'
-$s1 = $ws.CreateShortcut($desk)
-$s1.TargetPath = '{}'
-$s1.WorkingDirectory = '{}'
-$s1.IconLocation = '{},0'
-$s1.Description = 'FOSSBooks Enterprise 27'
-$s1.Save()
-
-$smDir = Join-Path ([Environment]::GetFolderPath('{prog_folder}')) 'FOSSBooks'
+$smDir = Join-Path ([Environment]::GetFolderPath($env:FB_PROG_FOLDER)) 'FOSSBooks'
 New-Item -ItemType Directory -Force -Path $smDir | Out-Null
 
-$s2 = $ws.CreateShortcut((Join-Path $smDir 'FOSSBooks.lnk'))
-$s2.TargetPath = '{}'
-$s2.WorkingDirectory = '{}'
-$s2.IconLocation = '{},0'
-$s2.Save()
+if ($env:FB_INC_APP -eq '1' -and (Test-Path -LiteralPath $env:FB_APP_EXE)) {
+    $desk = Join-Path ([Environment]::GetFolderPath($env:FB_DESK_FOLDER)) 'FOSSBooks.lnk'
+    $s1 = $ws.CreateShortcut($desk)
+    $s1.TargetPath = $env:FB_APP_EXE
+    $s1.WorkingDirectory = $env:FB_INSTALL_ROOT
+    $s1.IconLocation = "$($env:FB_APP_ICO),0"
+    $s1.Description = 'FOSSBooks Enterprise 27'
+    $s1.Save()
 
-$s3 = $ws.CreateShortcut((Join-Path $smDir 'FOSSBooks DB Server.lnk'))
-$s3.TargetPath = '{}'
-$s3.Arguments = '--data-dir "{}"'
-$s3.WorkingDirectory = '{}'
-$s3.IconLocation = '{},0'
-$s3.Save()
+    $s2 = $ws.CreateShortcut((Join-Path $smDir 'FOSSBooks.lnk'))
+    $s2.TargetPath = $env:FB_APP_EXE
+    $s2.WorkingDirectory = $env:FB_INSTALL_ROOT
+    $s2.IconLocation = "$($env:FB_APP_ICO),0"
+    $s2.Save()
+}
 
-$s4 = $ws.CreateShortcut((Join-Path $smDir 'FOSSBooks Launcher.lnk'))
-$s4.TargetPath = '{}'
-$s4.WorkingDirectory = '{}'
-$s4.IconLocation = '{},0'
-$s4.Save()
-"#,
-        app_exe.display(),
-        install_root.display(),
-        app_ico.display(),
-        app_exe.display(),
-        install_root.display(),
-        app_ico.display(),
-        db_exe.display(),
-        data_root.display(),
-        install_root.display(),
-        db_ico.display(),
-        launcher_exe.display(),
-        install_root.display(),
-        app_ico.display()
-    );
+if ($env:FB_INC_DB -eq '1' -and (Test-Path -LiteralPath $env:FB_DB_EXE)) {
+    $s3 = $ws.CreateShortcut((Join-Path $smDir 'FOSSBooks DB Server.lnk'))
+    $s3.TargetPath = $env:FB_DB_EXE
+    $s3.Arguments = "--data-dir `"$($env:FB_DATA_ROOT)`""
+    $s3.WorkingDirectory = $env:FB_INSTALL_ROOT
+    $s3.IconLocation = "$($env:FB_DB_ICO),0"
+    $s3.Save()
+}
+
+if (Test-Path -LiteralPath $env:FB_LAUNCHER_EXE) {
+    $s4 = $ws.CreateShortcut((Join-Path $smDir 'FOSSBooks Launcher.lnk'))
+    $s4.TargetPath = $env:FB_LAUNCHER_EXE
+    $s4.WorkingDirectory = $env:FB_INSTALL_ROOT
+    $s4.IconLocation = "$($env:FB_APP_ICO),0"
+    $s4.Save()
+}
+"#;
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .env("FB_DESK_FOLDER", desk_folder)
+        .env("FB_PROG_FOLDER", prog_folder)
+        .env("FB_INC_APP", if install_desktop { "1" } else { "0" })
+        .env("FB_INC_DB", if install_db { "1" } else { "0" })
+        .env("FB_APP_EXE", app_exe.as_os_str())
+        .env("FB_DB_EXE", db_exe.as_os_str())
+        .env("FB_LAUNCHER_EXE", launcher_exe.as_os_str())
+        .env("FB_INSTALL_ROOT", install_root.as_os_str())
+        .env("FB_DATA_ROOT", data_root.as_os_str())
+        .env("FB_APP_ICO", app_ico.as_os_str())
+        .env("FB_DB_ICO", db_ico.as_os_str())
         .output()
         .map_err(|e| format!("powershell shortcuts: {e}"))?;
     if !out.status.success() {
@@ -406,9 +442,9 @@ struct SetupWizardApp {
 }
 
 impl SetupWizardApp {
-    fn new() -> Self {
+    fn with_options(opts: InstallOptions) -> Self {
         Self {
-            opts: InstallOptions::default(),
+            opts,
             banner: None,
             logs: vec![format!("Ready to install FOSSBooks {FOSSBOOKS_VERSION} (64-bit).")],
             error: None,
@@ -663,7 +699,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "FOSSBooks Setup",
         native_opts,
-        Box::new(|_cc| Ok(Box::new(SetupWizardApp::new()))),
+        Box::new(move |_cc| Ok(Box::new(SetupWizardApp::with_options(opts)))),
     )
 }
 

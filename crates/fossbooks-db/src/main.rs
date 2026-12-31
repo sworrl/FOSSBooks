@@ -2,18 +2,60 @@
 
 mod gui;
 
+use chrono::{NaiveDate, Utc};
 use fossbooks_core::starter::demo_dataset;
+use fossbooks_core::{
+    Account, AccountType, Address, Customer, Invoice, Item, ItemKind, Money, TxnHeader, TxnKind,
+    Vendor, WriteMode,
+};
 use fossbooks_db::{
     build_http_router, spawn_tcp_listener, ServerState, DEFAULT_HTTP_ADDR, DEFAULT_PIPE_NAME,
     DEFAULT_TCP_ADDR,
 };
 use fossbooks_urd::import_piparr::import_piparr_directory;
-use fossbooks_urd::{load_or_create_master_key, restrict_dir_to_admins, DerivedKeys, UrdStore};
+use fossbooks_urd::qbw_native::DEFAULT_CATALOG_SCAN_PAGES;
+use fossbooks_urd::{
+    extract_qbw_dataset, load_or_create_master_key, restrict_dir_to_admins, DerivedKeys, UrdStore,
+};
 use gui::{run_server_manager_gui, ServerManagerConfig};
-use std::path::PathBuf;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::net::TcpListener;
-use tracing::{error, info};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tracing::{error, info, warn};
+
+#[cfg(windows)]
+fn attach_parent_console_if_cli(args: &[String]) {
+    let is_cli = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--version"
+                | "-V"
+                | "--headless"
+                | "--service"
+                | "--verify-chain"
+                | "--sync-qbw-users"
+                | "--backup"
+                | "--import-piparr"
+        )
+    });
+    if !is_cli {
+        return;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dwprocessid: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(0xFFFF_FFFF);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console_if_cli(_args: &[String]) {}
 
 fn default_data_dir() -> PathBuf {
     if !cfg!(windows) {
@@ -38,18 +80,25 @@ fn split_port(addr: &str, fallback: &str) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    attach_parent_console_if_cli(&args);
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("fossbooks-db {}", fossbooks_core::FOSSBOOKS_VERSION);
         return;
     }
     let mut data_dir = default_data_dir();
     let mut company_file: Option<PathBuf> = None;
+    let mut company_name: Option<String> = None;
     let mut pipe_name = DEFAULT_PIPE_NAME.to_string();
     let mut tcp_addr = DEFAULT_TCP_ADDR.to_string();
+    let mut tcp_explicit = false;
     let mut http_addr = DEFAULT_HTTP_ADDR.to_string();
     let mut seed_demo = false;
     let mut import_dir: Option<PathBuf> = None;
     let mut sync_qbw_users: Option<PathBuf> = None;
+    let mut bg_qbw_sync_path: Option<PathBuf> = None;
+    let mut bg_piparr_sync_url: Option<String> = None;
+    let mut require_auth = false;
+    let mut read_only_default = false;
     let mut verify_only = false;
     let mut backup_out: Option<PathBuf> = None;
     let mut web_dist: Option<PathBuf> = None;
@@ -71,12 +120,17 @@ fn main() {
                 auto_start = true;
                 i += 2;
             }
+            "--company-name" if i + 1 < args.len() => {
+                company_name = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--pipe-name" if i + 1 < args.len() => {
                 pipe_name = args[i + 1].clone();
                 i += 2;
             }
             "--tcp-addr" if i + 1 < args.len() => {
                 tcp_addr = args[i + 1].clone();
+                tcp_explicit = true;
                 lan_share = tcp_addr.starts_with("0.0.0.0");
                 i += 2;
             }
@@ -97,6 +151,22 @@ fn main() {
                 sync_qbw_users = Some(PathBuf::from(&args[i + 1]));
                 headless = true;
                 i += 2;
+            }
+            "--qbw-user-sync-path" if i + 1 < args.len() => {
+                bg_qbw_sync_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--piparr-sync-url" if i + 1 < args.len() => {
+                bg_piparr_sync_url = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--require-auth" => {
+                require_auth = true;
+                i += 1;
+            }
+            "--read-only-default" => {
+                read_only_default = true;
+                i += 1;
             }
             "--backup" if i + 1 < args.len() => {
                 backup_out = Some(PathBuf::from(&args[i + 1]));
@@ -122,6 +192,9 @@ fn main() {
             }
             "--lan" => {
                 lan_share = true;
+                if !tcp_explicit {
+                    tcp_addr = "0.0.0.0:24840".to_string();
+                }
                 i += 1;
             }
             "--screenshot" if i + 1 < args.len() => {
@@ -142,12 +215,17 @@ fn main() {
         rt.block_on(run_headless(
             data_dir,
             company_file,
+            company_name,
             pipe_name,
             tcp_addr,
             http_addr,
             seed_demo,
             import_dir,
             sync_qbw_users,
+            bg_qbw_sync_path,
+            bg_piparr_sync_url,
+            require_auth,
+            read_only_default,
             verify_only,
             backup_out,
             web_dist,
@@ -177,12 +255,17 @@ fn main() {
 async fn run_headless(
     data_dir: PathBuf,
     company_file: Option<PathBuf>,
+    company_name: Option<String>,
     pipe_name: String,
     tcp_addr: String,
     http_addr: String,
     seed_demo: bool,
     import_dir: Option<PathBuf>,
     sync_qbw_users: Option<PathBuf>,
+    bg_qbw_sync_path: Option<PathBuf>,
+    bg_piparr_sync_url: Option<String>,
+    require_auth: bool,
+    read_only_default: bool,
     verify_only: bool,
     backup_out: Option<PathBuf>,
     web_dist: Option<PathBuf>,
@@ -232,10 +315,12 @@ async fn run_headless(
                 error!("open read-only qbw '{}': {e}", qbw_path.display());
                 std::process::exit(1);
             });
-        let cat = fast.scan_catalog_single_pass(Some(1_500)).unwrap_or_else(|e| {
-            error!("scan qbw catalog '{}': {e}", qbw_path.display());
-            std::process::exit(1);
-        });
+        let cat = fast
+            .scan_catalog_single_pass(Some(DEFAULT_CATALOG_SCAN_PAGES))
+            .unwrap_or_else(|e| {
+                error!("scan qbw catalog '{}': {e}", qbw_path.display());
+                std::process::exit(1);
+            });
         let users = fast.read_isysuser_accounts(&cat);
         let synced = store
             .sync_qbw_isys_users(&users, "qbw-user-sync")
@@ -244,7 +329,10 @@ async fn run_headless(
                 std::process::exit(1);
             });
         println!("SYNCED_QBW_USERS={synced}");
-        info!("synced {synced} ISYSUSER accounts read-only from {}", qbw_path.display());
+        info!(
+            "synced {synced} ISYSUSER accounts read-only from {}",
+            qbw_path.display()
+        );
         if !verify_only && backup_out.is_none() {
             return;
         }
@@ -267,7 +355,39 @@ async fn run_headless(
         return;
     }
 
-    let state = Arc::new(ServerState::new(store.clone(), backup_dir, web_dist));
+    // Background in-process mirror & ISYSUSER sync (avoids redb exclusive-lock contention)
+    if bg_piparr_sync_url.is_some() || bg_qbw_sync_path.is_some() {
+        let sync_store = store.clone();
+        let piparr_url = bg_piparr_sync_url.clone();
+        let qbw_path = bg_qbw_sync_path.clone();
+        let cname = company_name.clone();
+        tokio::spawn(async move {
+            let mut tick_count: u64 = 0;
+            loop {
+                let run_qbw_users = tick_count == 0 || tick_count % 24 == 0;
+                if let Err(e) = sync_live_mirror_once(
+                    &sync_store,
+                    piparr_url.as_deref(),
+                    qbw_path.as_deref(),
+                    cname.as_deref(),
+                    run_qbw_users,
+                )
+                .await
+                {
+                    warn!("mirror sync pass failed: {e}");
+                }
+                tick_count = tick_count.wrapping_add(1);
+                tokio::time::sleep(Duration::from_secs(600)).await;
+            }
+        });
+    }
+
+    let mut st = ServerState::new(store.clone(), backup_dir, web_dist)
+        .with_require_auth(require_auth);
+    if read_only_default {
+        st = st.with_write_mode(WriteMode::ReadOnlyVetting);
+    }
+    let state = Arc::new(st);
 
     #[cfg(windows)]
     {
@@ -293,7 +413,9 @@ async fn run_headless(
     let bound_tcp = spawn_tcp_listener(state.clone(), &tcp_addr)
         .await
         .expect("bind tcp");
-    info!("listening on LAN TCP {bound_tcp}");
+    info!(
+        "listening on LAN TCP {bound_tcp} (require_auth={require_auth}, read_only_default={read_only_default})"
+    );
 
     let http_listener = TcpListener::bind(&http_addr).await.expect("bind http");
     let bound_http = http_listener.local_addr().unwrap();
@@ -307,4 +429,470 @@ async fn run_headless(
         })
         .await
         .expect("http server");
+}
+
+async fn sync_live_mirror_once(
+    store: &Arc<UrdStore>,
+    piparr_url: Option<&str>,
+    qbw_path: Option<&Path>,
+    company_name: Option<&str>,
+    sync_qbw_users: bool,
+) -> Result<(), String> {
+    let mut accounts: Vec<Account> = Vec::new();
+    let mut customers: Vec<Customer> = Vec::new();
+    let mut vendors: Vec<Vendor> = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
+    let mut invoices: Vec<Invoice> = Vec::new();
+
+    if let Some(url) = piparr_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(hp) = parse_host_port(url) {
+            if let Ok(v) = local_http_get_json(&hp, "/api/directory", Duration::from_secs(45)).await {
+                if let Some(arr) = v.get("contacts").and_then(|x| x.as_array()) {
+                    for (idx, c) in arr.iter().enumerate() {
+                        let ty = val_str(c, "type");
+                        if ty.eq_ignore_ascii_case("customer") {
+                            customers.push(customer_from_dir(c));
+                        } else if ty.eq_ignore_ascii_case("vendor") {
+                            vendors.push(vendor_from_dir(idx, c));
+                        }
+                    }
+                }
+            }
+            if let Ok(v) = local_http_get_json(
+                &hp,
+                "/api/inventory?limit=5000&offset=0",
+                Duration::from_secs(30),
+            )
+            .await
+            {
+                if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
+                    for (idx, it) in arr.iter().enumerate() {
+                        items.push(item_from_inv_json(idx, it));
+                    }
+                }
+            }
+            if let Ok(v) =
+                local_http_get_json(&hp, "/api/owner/metrics", Duration::from_secs(15)).await
+            {
+                if let Some(arr) = v
+                    .get("metrics")
+                    .and_then(|m| m.get("accounts"))
+                    .and_then(|a| a.as_array())
+                {
+                    for (idx, a) in arr.iter().enumerate() {
+                        let name = val_str(a, "name");
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let ty_s = a.get("type").and_then(|x| x.as_str()).unwrap_or("OtherAsset");
+                        let bal = a.get("balance").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        accounts.push(Account {
+                            list_id: format!("acct-live-{idx}"),
+                            edit_sequence: 1,
+                            account_number: String::new(),
+                            name: name.clone(),
+                            full_name: name,
+                            account_type: map_acct_type(ty_s),
+                            description: ty_s.to_string(),
+                            balance: Money((bal * 100.0).round() as i64),
+                            is_active: true,
+                        });
+                    }
+                }
+            }
+            if let Ok(v) =
+                local_http_get_json(&hp, "/api/orders?limit=250", Duration::from_secs(20)).await
+            {
+                if let Some(arr) = v.get("orders").and_then(|x| x.as_array()) {
+                    for o in arr {
+                        invoices.push(invoice_from_order(o));
+                    }
+                }
+            }
+        }
+    }
+
+    let need_qbw_entities =
+        accounts.is_empty() || customers.is_empty() || vendors.is_empty() || items.is_empty() || invoices.is_empty();
+    if let Some(qp) = qbw_path {
+        if qp.exists() && (sync_qbw_users || need_qbw_entities) {
+            let qp_owned = qp.to_path_buf();
+            let store_clone = store.clone();
+            let qbw_res = tokio::task::spawn_blocking(move || -> Result<Option<fossbooks_urd::QbwExtractedDataset>, String> {
+                if need_qbw_entities {
+                    let ds = extract_qbw_dataset(&qp_owned)?;
+                    if sync_qbw_users {
+                        let _ = store_clone.sync_qbw_isys_users(&ds.isys_users, "qbw-user-sync");
+                    }
+                    Ok(Some(ds))
+                } else {
+                    let fast = fossbooks_urd::FastQbwStore::open_read_only(&qp_owned)?;
+                    let cat = fast.scan_catalog_single_pass(Some(DEFAULT_CATALOG_SCAN_PAGES))?;
+                    let users = fast.read_isysuser_accounts(&cat);
+                    let synced = store_clone
+                        .sync_qbw_isys_users(&users, "qbw-user-sync")
+                        .map_err(|e| e.to_string())?;
+                    info!("background ISYSUSER sync updated {synced} accounts");
+                    Ok(None)
+                }
+            })
+            .await
+            .map_err(|e| format!("qbw sync join: {e}"))??;
+
+            if let Some(ds) = qbw_res {
+                if accounts.is_empty() {
+                    accounts = ds.accounts;
+                }
+                if customers.is_empty() {
+                    customers = ds.customers;
+                }
+                if vendors.is_empty() {
+                    vendors = ds.vendors;
+                }
+                if items.is_empty() {
+                    items = ds.items;
+                }
+                if invoices.is_empty() {
+                    invoices = ds.invoices;
+                }
+            }
+        }
+    }
+
+    if !accounts.is_empty()
+        || !customers.is_empty()
+        || !vendors.is_empty()
+        || !items.is_empty()
+        || !invoices.is_empty()
+    {
+        let st = store.clone();
+        let cn = company_name.map(String::from);
+        let n = tokio::task::spawn_blocking(move || {
+            st.sync_mirror_snapshot(
+                cn.as_deref(),
+                &accounts,
+                &customers,
+                &vendors,
+                &items,
+                &invoices,
+                "piparr-mirror-sync",
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("mirror upsert join: {e}"))??;
+        info!("shared URD mirror sync complete ({n} entities upserted)");
+    }
+    Ok(())
+}
+
+fn parse_host_port(url: &str) -> Result<String, String> {
+    let without = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .unwrap_or(url.trim());
+    let hp = without.split('/').next().unwrap_or("").trim();
+    if hp.is_empty() {
+        return Err("empty host".into());
+    }
+    if hp.contains(':') {
+        Ok(hp.to_string())
+    } else {
+        Ok(format!("{hp}:80"))
+    }
+}
+
+async fn local_http_get_json(host_port: &str, path: &str, dur: Duration) -> Result<Value, String> {
+    let mut stream = tokio::time::timeout(dur, TcpStream::connect(host_port))
+        .await
+        .map_err(|_| format!("timeout connecting {host_port}"))?
+        .map_err(|e| format!("connect {host_port}: {e}"))?;
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    let raw = tokio::time::timeout(dur, async {
+        stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+        let mut buf = Vec::with_capacity(32 * 1024);
+        stream.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+        Ok::<Vec<u8>, String>(buf)
+    })
+    .await
+    .map_err(|_| format!("timeout reading {path}"))??;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response".to_string())?;
+    let hdr = String::from_utf8_lossy(&raw[..sep]);
+    let code = hdr
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if code != 200 {
+        return Err(format!("HTTP {code} on {path}"));
+    }
+    let chunked = hdr
+        .lines()
+        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+    let body_raw = &raw[sep + 4..];
+    let body = if chunked {
+        decode_chunked_bytes(body_raw)
+    } else {
+        body_raw.to_vec()
+    };
+    serde_json::from_slice::<Value>(&body).map_err(|e| format!("json {path}: {e}"))
+}
+
+fn decode_chunked_bytes(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < input.len() {
+        let Some(rel) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let line = String::from_utf8_lossy(&input[pos..pos + rel]);
+        let hex_sz = line.split(';').next().unwrap_or("").trim();
+        let Ok(sz) = usize::from_str_radix(hex_sz, 16) else {
+            break;
+        };
+        pos += rel + 2;
+        if sz == 0 {
+            break;
+        }
+        let end = (pos + sz).min(input.len());
+        out.extend_from_slice(&input[pos..end]);
+        pos = end;
+        if pos + 2 <= input.len() && &input[pos..pos + 2] == b"\r\n" {
+            pos += 2;
+        }
+    }
+    out
+}
+
+fn val_str(v: &Value, k: &str) -> String {
+    v.get(k)
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn money_val(v: Option<&Value>) -> Money {
+    let Some(val) = v else {
+        return Money::ZERO;
+    };
+    if let Some(f) = val.as_f64() {
+        return Money((f * 100.0).round() as i64);
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(m) = Money::from_str_dollars(s) {
+            return m;
+        }
+        if let Ok(f) = s.trim().parse::<f64>() {
+            return Money((f * 100.0).round() as i64);
+        }
+    }
+    Money::ZERO
+}
+
+fn map_acct_type(s: &str) -> AccountType {
+    match s.trim() {
+        "Bank" => AccountType::Bank,
+        "AccountsReceivable" | "Accounts Receivable" => AccountType::AccountsReceivable,
+        "OtherCurrentAsset" | "Other Current Asset" => AccountType::OtherCurrentAsset,
+        "FixedAsset" | "Fixed Asset" => AccountType::FixedAsset,
+        "OtherAsset" | "Other Asset" => AccountType::OtherAsset,
+        "AccountsPayable" | "Accounts Payable" => AccountType::AccountsPayable,
+        "CreditCard" | "Credit Card" => AccountType::CreditCard,
+        "OtherCurrentLiability" | "Other Current Liability" => AccountType::OtherCurrentLiability,
+        "LongTermLiability" | "Long Term Liability" => AccountType::LongTermLiability,
+        "Equity" => AccountType::Equity,
+        "Income" => AccountType::Income,
+        "CostOfGoodsSold" | "Cost of Goods Sold" => AccountType::CostOfGoodsSold,
+        "Expense" => AccountType::Expense,
+        "OtherIncome" | "Other Income" => AccountType::OtherIncome,
+        "OtherExpense" | "Other Expense" => AccountType::OtherExpense,
+        _ => AccountType::OtherAsset,
+    }
+}
+
+fn customer_from_dir(v: &Value) -> Customer {
+    let name = val_str(v, "name");
+    let serial = val_str(v, "serial");
+    let addr = Address {
+        addr1: val_str(v, "address"),
+        ..Default::default()
+    };
+    Customer {
+        list_id: if serial.is_empty() {
+            format!("cust-{name}")
+        } else {
+            serial
+        },
+        edit_sequence: 1,
+        name: name.clone(),
+        full_name: name.clone(),
+        company_name: name,
+        phone: val_str(v, "phone"),
+        alt_phone: String::new(),
+        email: val_str(v, "email"),
+        contact: String::new(),
+        bill_address: addr.clone(),
+        ship_address: addr,
+        terms_id: None,
+        terms_name: val_str(v, "terms"),
+        price_level_id: None,
+        price_level_name: String::new(),
+        sales_rep: String::new(),
+        resale_number: String::new(),
+        credit_limit: Money::ZERO,
+        balance: money_val(v.get("balance")),
+        customer_type: "Wholesale".into(),
+        is_active: v.get("active").and_then(|x| x.as_bool()).unwrap_or(true),
+        notes: String::new(),
+    }
+}
+
+fn vendor_from_dir(idx: usize, v: &Value) -> Vendor {
+    let name = val_str(v, "name");
+    let serial = val_str(v, "serial");
+    Vendor {
+        list_id: if serial.is_empty() {
+            format!("vend-{idx}")
+        } else {
+            serial
+        },
+        edit_sequence: 1,
+        name: name.clone(),
+        company_name: name,
+        phone: val_str(v, "phone"),
+        email: val_str(v, "email"),
+        contact: String::new(),
+        address: Address {
+            addr1: val_str(v, "address"),
+            ..Default::default()
+        },
+        terms_name: val_str(v, "terms"),
+        account_number: String::new(),
+        balance: money_val(v.get("balance")),
+        is_1099: false,
+        is_active: v.get("active").and_then(|x| x.as_bool()).unwrap_or(true),
+    }
+}
+
+fn item_from_inv_json(idx: usize, v: &Value) -> Item {
+    let code = val_str(v, "item_code");
+    let item_name = val_str(v, "item_name");
+    let display = if !code.is_empty() {
+        code.clone()
+    } else if !item_name.is_empty() {
+        item_name.clone()
+    } else {
+        format!("ITEM-{idx}")
+    };
+    let desc = val_str(v, "description");
+    let list_id = {
+        let s = val_str(v, "list_id");
+        if s.is_empty() {
+            format!("item-{idx}")
+        } else {
+            s
+        }
+    };
+    let stock = v.get("stock_on_hand").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let mut uom = val_str(v, "default_uom");
+    if uom.is_empty() {
+        uom = "case".into();
+    }
+    Item {
+        list_id,
+        edit_sequence: 1,
+        name: display.clone(),
+        full_name: if item_name.is_empty() { display } else { item_name },
+        sku: code,
+        kind: ItemKind::Inventory,
+        sales_desc: if desc.is_empty() {
+            val_str(v, "item_name")
+        } else {
+            desc.clone()
+        },
+        purchase_desc: desc,
+        sales_price: money_val(v.get("base_price")),
+        purchase_cost: money_val(v.get("cost_basis")),
+        uom,
+        income_account_id: String::new(),
+        cogs_account_id: String::new(),
+        asset_account_id: String::new(),
+        preferred_vendor_id: None,
+        qty_on_hand_millis: (stock * 1000.0).round() as i64,
+        qty_on_sales_order_millis: 0,
+        qty_on_po_millis: 0,
+        reorder_point_millis: 0,
+        site_quantities_millis: BTreeMap::new(),
+        bom: Vec::new(),
+        lot_tracking: false,
+        is_taxable: false,
+        is_active: true,
+    }
+}
+
+fn invoice_from_order(v: &Value) -> Invoice {
+    let qb_ref = val_str(v, "qb_ref_number");
+    let order_ref = val_str(v, "order_ref");
+    let ref_number = if qb_ref.is_empty() {
+        order_ref.clone()
+    } else {
+        qb_ref
+    };
+    let txn_id = {
+        let id = val_str(v, "qb_txn_id");
+        if id.is_empty() {
+            format!("mir-{ref_number}")
+        } else {
+            id
+        }
+    };
+    let customer = val_str(v, "customer");
+    let txn_date = NaiveDate::parse_from_str(&val_str(v, "txn_date"), "%Y-%m-%d")
+        .unwrap_or_else(|_| Utc::now().date_naive());
+    let total = money_val(v.get("total_amount"));
+    let now = Utc::now();
+    Invoice {
+        header: TxnHeader {
+            txn_id,
+            edit_sequence: 1,
+            kind: TxnKind::Invoice,
+            ref_number,
+            txn_date,
+            due_date: None,
+            ship_date: None,
+            entity_id: format!("cust-{customer}"),
+            entity_name: customer,
+            account_id: String::new(),
+            class_name: String::new(),
+            po_number: order_ref,
+            terms_name: val_str(v, "terms"),
+            sales_rep: String::new(),
+            ship_via: String::new(),
+            fob: String::new(),
+            memo: val_str(v, "status"),
+            created_at: now,
+            updated_at: now,
+            is_closed: false,
+        },
+        bill_address: Address::default(),
+        ship_address: Address::default(),
+        template_name: "Invoice".into(),
+        lines: Vec::new(),
+        subtotal: total,
+        tax_rate_bps: 0,
+        tax_amount: Money::ZERO,
+        total,
+        applied_payments: Money::ZERO,
+        balance_remaining: total,
+        customer_message: String::new(),
+        source_sales_order_id: None,
+    }
 }

@@ -2,20 +2,156 @@ use crate::sa17_cipher::{
     decode_qb_username, encode_qb_username, parse_sa17_slotted_rows, verify_raw_page_crc,
     verify_sa17_password, Sa17HeaderInfo,
 };
+use crate::user_profile::verify_windows_domain_logon;
 use chrono::{NaiveDate, Utc};
 use fossbooks_core::{
     Account, AccountType, Address, Bill, Class, Customer, DirectoryUser, Employee, IdentitySource,
     Invoice, Item, ItemKind, Money, PurchaseOrder, SalesOrder, Terms, TxnHeader, TxnKind, Vendor,
 };
-use opensqlany::{ApModel, Page, PageStore, PageType, ReadOptions as SaReadOptions, SlottedPage};
+use opensqlany::{Page, PageType, ReadOptions as SaReadOptions, SlottedPage};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 const PAGE_DATA_END: usize = 0xFF0;
 const SYSTABLE_PREFIX: [u8; 4] = [0x05, 0x00, 0x00, 0x00];
 const SYSCOLUMN_TAG: [u8; 8] = [0x01, 0x52, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
 const ISYSUSER_TABLE_ID: u32 = 9;
+pub const DEFAULT_CATALOG_SCAN_PAGES: u64 = 6_144;
+
+/// Zero-copy, strictly read-only random-access SA17 `.qbw` page reader (never loads multi-GB files into RAM).
+pub struct PagedQbwFile {
+    file: File,
+    page_size: usize,
+    file_size_bytes: u64,
+    page_count: u64,
+}
+
+impl PagedQbwFile {
+    pub fn open_read_only(path: &Path) -> Result<Self, String> {
+        let file = OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|e| format!("open read-only '{}': {e}", path.display()))?;
+        let file_size_bytes = file
+            .metadata()
+            .map_err(|e| format!("metadata '{}': {e}", path.display()))?
+            .len();
+        if file_size_bytes < 512 {
+            return Err(format!(
+                "file '{}' too small ({file_size_bytes} bytes)",
+                path.display()
+            ));
+        }
+        let mut pg0 = [0u8; 512];
+        read_exact_at(&file, 0, &mut pg0)?;
+        let page_size = Sa17HeaderInfo::parse(&pg0)
+            .map(|h| h.page_size)
+            .unwrap_or(4096);
+        let page_count = file_size_bytes / page_size as u64;
+        Ok(Self {
+            file,
+            page_size,
+            file_size_bytes,
+            page_count,
+        })
+    }
+
+    pub fn page_count(&self) -> u64 {
+        self.page_count
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        self.file_size_bytes
+    }
+
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    pub fn read_page_raw(&self, page_no: u64) -> Result<Vec<u8>, String> {
+        if page_no >= self.page_count {
+            return Err(format!(
+                "page {page_no} out of range (page_count={})",
+                self.page_count
+            ));
+        }
+        let mut buf = vec![0u8; self.page_size];
+        let off = page_no
+            .checked_mul(self.page_size as u64)
+            .ok_or_else(|| "page offset overflow".to_string())?;
+        read_exact_at(&self.file, off, &mut buf)?;
+        Ok(buf)
+    }
+
+    pub fn read_pages_batch(&self, start_page: u64, count: u64) -> Result<Vec<u8>, String> {
+        if start_page >= self.page_count || count == 0 {
+            return Ok(Vec::new());
+        }
+        let actual = count.min(self.page_count - start_page);
+        let byte_len = (actual as usize)
+            .checked_mul(self.page_size)
+            .ok_or_else(|| "batch size overflow".to_string())?;
+        let mut buf = vec![0u8; byte_len];
+        let off = start_page
+            .checked_mul(self.page_size as u64)
+            .ok_or_else(|| "batch offset overflow".to_string())?;
+        read_exact_at(&self.file, off, &mut buf)?;
+        Ok(buf)
+    }
+
+    pub fn page_type(&self, page_no: u64) -> Result<Option<PageType>, String> {
+        let raw = self.read_page_raw(page_no)?;
+        if raw.iter().all(|&b| b == 0) {
+            return Ok(None);
+        }
+        let page = Page::from_bytes(page_no, &raw)
+            .map_err(|e| format!("parse page {page_no}: {e}"))?;
+        if page.is_unallocated() {
+            Ok(None)
+        } else {
+            Ok(Some(page.trailer().page_type()))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<(), String> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file
+            .seek_read(buf, offset)
+            .map_err(|e| format!("seek_read at {offset}: {e}"))?;
+        if n == 0 {
+            return Err(format!("unexpected EOF reading at offset {offset}"));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<(), String> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file
+            .read_at(buf, offset)
+            .map_err(|e| format!("read_at {offset}: {e}"))?;
+        if n == 0 {
+            return Err(format!("unexpected EOF reading at offset {offset}"));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
+fn read_exact_at(_file: &File, _offset: u64, _buf: &mut [u8]) -> Result<(), String> {
+    Err("Random-access file reads unsupported on this platform".into())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QbwColumnInfo {
@@ -79,6 +215,8 @@ pub struct QbwIsysUser {
     pub role_hint: String,
     pub is_hex_qb_user: bool,
     pub has_password_hash: bool,
+    #[serde(default)]
+    pub password_unparsed: bool,
     #[serde(skip)]
     pub password_blob: Option<[u8; 37]>,
 }
@@ -132,68 +270,43 @@ pub struct QbwExtractedDataset {
     pub notes: Vec<String>,
 }
 
-/// Fast de-obfuscated slotted-page reader using exact SA17 cipher rules with `opensqlany` fallback.
+/// Fast, constant-memory de-obfuscated slotted-page reader using exact SA17 cipher rules.
 pub struct FastQbwStore {
-    pub store: PageStore,
+    pub store: PagedQbwFile,
     pub sa17: Option<Sa17HeaderInfo>,
-    pub model: Option<ApModel>,
 }
 
 impl FastQbwStore {
     pub fn open_read_only(path: &Path) -> Result<Self, String> {
-        let store = PageStore::open(path)
-            .map_err(|e| format!("PageStore::open '{}': {e}", path.display()))?;
+        let store = PagedQbwFile::open_read_only(path)?;
         let sa17 = store
-            .page(0)
+            .read_page_raw(0)
             .ok()
-            .and_then(|p0| Sa17HeaderInfo::parse(p0.bytes()).ok());
-        let model = if sa17.map(|h| h.is_simple_obfuscation()).unwrap_or(false) {
-            None
-        } else {
-            Some(
-                ApModel::learn(&store, &SaReadOptions::lenient())
-                    .map_err(|e| format!("ApModel::learn '{}': {e}", path.display()))?,
-            )
-        };
-        Ok(Self { store, sa17, model })
+            .and_then(|p0| Sa17HeaderInfo::parse(&p0).ok());
+        Ok(Self { store, sa17 })
     }
 
-    pub fn decode_page_bytes(&self, page_no: u64) -> Result<[u8; 4096], String> {
-        let page = self
-            .store
-            .page(page_no)
-            .map_err(|e| format!("read page {page_no}: {e}"))?;
+    pub fn decode_raw_page_bytes(&self, page_no: u64, raw: &[u8]) -> Result<[u8; 4096], String> {
         let mut out = [0u8; 4096];
-        if page.is_unallocated() {
-            out.copy_from_slice(page.bytes());
+        if raw.iter().all(|&b| b == 0) {
             return Ok(out);
         }
         if let Some(hdr) = &self.sa17 {
-            if hdr.is_simple_obfuscation() && page.bytes().len() == hdr.page_size {
-                let dec = hdr.decode_page(page.bytes(), page_no as u32)?;
+            if hdr.is_simple_obfuscation() && raw.len() == hdr.page_size {
+                let dec = hdr.decode_page(raw, page_no as u32)?;
                 let len = dec.len().min(4096);
                 out[..len].copy_from_slice(&dec[..len]);
                 return Ok(out);
             }
         }
-        if let Some(model) = &self.model {
-            let dec = model
-                .deobfuscate(&self.store, page_no, &SaReadOptions::lenient())
-                .map_err(|e| format!("deobfuscate page {page_no}: {e}"))?;
-            out.copy_from_slice(dec.bytes());
-            if dec.confidence() == opensqlany::Confidence::Unverified
-                && out[0] != 0
-                && out[..12].iter().all(|&b| b == out[0])
-            {
-                let shift = out[0];
-                for b in &mut out[..PAGE_DATA_END] {
-                    *b = b.wrapping_sub(shift);
-                }
-            }
-            return Ok(out);
-        }
-        out.copy_from_slice(page.bytes());
+        let len = raw.len().min(4096);
+        out[..len].copy_from_slice(&raw[..len]);
         Ok(out)
+    }
+
+    pub fn decode_page_bytes(&self, page_no: u64) -> Result<[u8; 4096], String> {
+        let raw = self.store.read_page_raw(page_no)?;
+        self.decode_raw_page_bytes(page_no, &raw)
     }
 
     pub fn decode_page_body(&self, page_no: u64) -> Result<Vec<u8>, String> {
@@ -258,62 +371,62 @@ impl FastQbwStore {
         let mut primary_idx_names: BTreeMap<u32, (u32, String, u64)> = BTreeMap::new();
         let mut isysuser_pages = Vec::new();
 
-        for pn in 1..limit {
-            let Ok(page) = self.store.page(pn) else {
+        let ps = self.store.page_size();
+        const BATCH_PAGES: u64 = 256;
+        let mut batch_start = 1u64;
+        while batch_start < limit {
+            let batch_count = BATCH_PAGES.min(limit - batch_start);
+            let Ok(chunk) = self.store.read_pages_batch(batch_start, batch_count) else {
+                batch_start += batch_count;
                 continue;
             };
-            if page.is_unallocated() || page.trailer().page_type() != PageType::Extent {
-                continue;
-            }
-            extent_pages_scanned += 1;
-            let Ok(bytes) = self.decode_page_bytes(pn) else {
-                continue;
-            };
-            if bytes[0x10] == 0x04 {
-                let tid = u32::from_le_bytes([bytes[0x18], bytes[0x19], bytes[0x1a], bytes[0x1b]]);
-                if tid == ISYSUSER_TABLE_ID {
-                    isysuser_pages.push(pn);
+            for offset_idx in 0..batch_count {
+                let pn = batch_start + offset_idx;
+                let s = (offset_idx as usize) * ps;
+                let raw = &chunk[s..s + ps];
+                let Ok(page) = Page::from_bytes(pn, raw) else {
+                    continue;
+                };
+                if page.is_unallocated() || page.trailer().page_type() != PageType::Extent {
+                    continue;
                 }
-            }
-            let body = &bytes[..PAGE_DATA_END];
-
-            let has_tab_prefix = body.windows(4).any(|w| w == SYSTABLE_PREFIX);
-            let has_col_tag = body.windows(8).any(|w| w == SYSCOLUMN_TAG);
-            let has_phys_tag = body.windows(3).any(|w| w == [0x00, 0x00, 0xC0] || w == [0x00, 0x00, 0x80]);
-
-            if has_tab_prefix {
-                for entry in scan_systable_rows(body, pn) {
-                    by_table_name.entry(entry.name.clone()).or_insert(entry);
-                }
-            }
-            if has_phys_tag {
-                for (tid, root_pg, row_cnt, is_c0) in scan_sysphysidx_body(body, total as u32) {
-                    if is_c0 {
-                        table_roots.insert(tid, (root_pg, row_cnt));
-                    } else {
-                        table_roots.entry(tid).or_insert((root_pg, row_cnt));
+                extent_pages_scanned += 1;
+                let Ok(bytes) = self.decode_raw_page_bytes(pn, raw) else {
+                    continue;
+                };
+                if bytes[0x10] == 0x04 {
+                    let tid = u32::from_le_bytes([bytes[0x18], bytes[0x19], bytes[0x1a], bytes[0x1b]]);
+                    if tid == ISYSUSER_TABLE_ID {
+                        isysuser_pages.push(pn);
                     }
                 }
-                for (oid, tid, tname) in scan_isysidx_primary_names(body) {
-                    primary_idx_names.entry(oid).or_insert((tid, tname, pn));
+                let body = &bytes[..PAGE_DATA_END];
+
+                let has_tab_prefix = body.windows(4).any(|w| w == SYSTABLE_PREFIX);
+                let has_col_tag = body.windows(8).any(|w| w == SYSCOLUMN_TAG);
+                let has_phys_tag = body.windows(3).any(|w| w == [0x00, 0x00, 0xC0] || w == [0x00, 0x00, 0x80]);
+
+                if has_tab_prefix {
+                    for entry in scan_systable_rows(body, pn) {
+                        by_table_name.entry(entry.name.clone()).or_insert(entry);
+                    }
                 }
-            }
-            if has_col_tag {
-                if let Some(slotted) = parse_sa17_slotted_rows(&bytes) {
-                    for row in slotted.slots.into_iter().flatten() {
-                        if let Some(col) = parse_syscolumn_row(&row) {
-                            if cols_seen.insert((col.owner_object_id, col.column_id)) {
-                                columns_by_owner
-                                    .entry(col.owner_object_id)
-                                    .or_default()
-                                    .push(col);
-                            }
+                if has_phys_tag {
+                    for (tid, root_pg, row_cnt, is_c0) in scan_sysphysidx_body(body, total as u32) {
+                        if is_c0 {
+                            table_roots.insert(tid, (root_pg, row_cnt));
+                        } else {
+                            table_roots.entry(tid).or_insert((root_pg, row_cnt));
                         }
                     }
-                } else if let Ok(p_view) = Page::from_bytes(pn, &bytes) {
-                    if let Ok(slotted) = SlottedPage::parse(p_view, &opts) {
-                        for row in slotted.rows() {
-                            if let Some(col) = parse_syscolumn_row(row.bytes()) {
+                    for (oid, tid, tname) in scan_isysidx_primary_names(body) {
+                        primary_idx_names.entry(oid).or_insert((tid, tname, pn));
+                    }
+                }
+                if has_col_tag {
+                    if let Some(slotted) = parse_sa17_slotted_rows(&bytes) {
+                        for row in slotted.slots.into_iter().flatten() {
+                            if let Some(col) = parse_syscolumn_row(&row) {
                                 if cols_seen.insert((col.owner_object_id, col.column_id)) {
                                     columns_by_owner
                                         .entry(col.owner_object_id)
@@ -322,9 +435,23 @@ impl FastQbwStore {
                                 }
                             }
                         }
+                    } else if let Ok(p_view) = Page::from_bytes(pn, &bytes) {
+                        if let Ok(slotted) = SlottedPage::parse(p_view, &opts) {
+                            for row in slotted.rows() {
+                                if let Some(col) = parse_syscolumn_row(row.bytes()) {
+                                    if cols_seen.insert((col.owner_object_id, col.column_id)) {
+                                        columns_by_owner
+                                            .entry(col.owner_object_id)
+                                            .or_default()
+                                            .push(col);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
+            batch_start += batch_count;
         }
 
         // Merge any tables discovered via ISYSIDX index_id==0 that SYSTABLE missed
@@ -385,19 +512,16 @@ impl FastQbwStore {
             if !visited_nodes.insert(pn) {
                 continue;
             }
-            let Ok(page) = self.store.page(pn) else {
+            let Ok(Some(pt)) = self.store.page_type(pn) else {
                 continue;
             };
-            if page.is_unallocated() {
-                continue;
-            }
-            if page.trailer().page_type() == PageType::Extent {
+            if pt == PageType::Extent {
                 if seen_extents.insert(pn) {
                     extent_pages.push(pn);
                 }
                 continue;
             }
-            if page.trailer().page_type() != PageType::Alloc {
+            if pt != PageType::Alloc {
                 continue;
             }
             let Ok(body) = self.decode_page_body(pn) else {
@@ -411,14 +535,12 @@ impl FastQbwStore {
                     found_leaf_extents += 1;
                     continue;
                 }
-                if let Ok(dp_page) = self.store.page(dp) {
-                    if !dp_page.is_unallocated() && dp_page.trailer().page_type() == PageType::Extent {
-                        seen_extents.insert(dp);
-                        extent_pages.push(dp);
-                        found_leaf_extents += 1;
-                        if extent_pages.len() >= max_extent_pages {
-                            break;
-                        }
+                if let Ok(Some(PageType::Extent)) = self.store.page_type(dp) {
+                    seen_extents.insert(dp);
+                    extent_pages.push(dp);
+                    found_leaf_extents += 1;
+                    if extent_pages.len() >= max_extent_pages {
+                        break;
                     }
                 }
             }
@@ -433,10 +555,8 @@ impl FastQbwStore {
             if is_internal {
                 for cand in extract_internal_child_pages(&body, total_pages, pn) {
                     if !visited_nodes.contains(&cand) {
-                        if let Ok(cp) = self.store.page(cand) {
-                            if !cp.is_unallocated() && cp.trailer().page_type() == PageType::Alloc {
-                                queue.push_back(cand);
-                            }
+                        if let Ok(Some(PageType::Alloc)) = self.store.page_type(cand) {
+                            queue.push_back(cand);
                         }
                     }
                 }
@@ -477,13 +597,13 @@ impl FastQbwStore {
         }
         for tbl in ["ISYSUSER", "SYSUSER"] {
             if let Some((root_pg, _)) = cat.root_for_table(tbl) {
-                for pn in self.walk_btree_extent_pages(root_pg, 32) {
+                for pn in self.walk_btree_extent_pages(root_pg, 128) {
                     candidate_pages.insert(pn);
                 }
             }
         }
 
-        let mut by_db_user: BTreeMap<String, QbwIsysUser> = BTreeMap::new();
+        let mut by_db_user: BTreeMap<String, (u64, QbwIsysUser)> = BTreeMap::new();
         for pn in candidate_pages {
             let Ok(slots) = self.read_slotted_slots(pn) else {
                 continue;
@@ -506,18 +626,29 @@ impl FastQbwStore {
                 }
                 let rest = &row[17 + nlen..];
                 let mut password_blob: Option<[u8; 37]> = None;
+                let mut password_unparsed = false;
                 if rest.len() >= 14 && rest[0] == 0x80 && rest[1] == 0x00 {
                     if let Some(blob) = self.read_out_of_row_blob(rest) {
                         if blob.len() == 37 && blob[0] == 0x01 {
                             let mut arr = [0u8; 37];
                             arr.copy_from_slice(&blob);
                             password_blob = Some(arr);
+                        } else {
+                            password_unparsed = true;
                         }
+                    } else {
+                        password_unparsed = true;
                     }
                 } else if rest.len() >= 38 && rest[0] == 0x25 && rest[1] == 0x01 {
                     let mut arr = [0u8; 37];
                     arr.copy_from_slice(&rest[1..38]);
                     password_blob = Some(arr);
+                } else if !rest.is_empty() && rest[0] != 0x00 {
+                    // Any non-zero length/type prefix that did not decode to a 37-byte SHA-256 hash
+                    // fails closed so login cannot fall back to an empty password.
+                    if rest[0] == 0x25 || rest[0] == 0x80 || (rest[0] >= 16 && rest.len() > rest[0] as usize) {
+                        password_unparsed = true;
+                    }
                 }
 
                 let decoded = decode_qb_username(&db_username);
@@ -540,21 +671,25 @@ impl FastQbwStore {
                     role_hint,
                     is_hex_qb_user,
                     has_password_hash,
+                    password_unparsed,
                     password_blob,
                 };
                 match by_db_user.get_mut(&key) {
-                    Some(prev) => {
-                        if !prev.has_password_hash && entry.has_password_hash {
+                    Some((prev_pn, prev)) => {
+                        let prefer_new = (!prev.has_password_hash && entry.has_password_hash)
+                            || (entry.has_password_hash && pn > *prev_pn);
+                        if prefer_new {
+                            *prev_pn = pn;
                             *prev = entry;
                         }
                     }
                     None => {
-                        by_db_user.insert(key, entry);
+                        by_db_user.insert(key, (pn, entry));
                     }
                 }
             }
         }
-        by_db_user.into_values().collect()
+        by_db_user.into_values().map(|(_, u)| u).collect()
     }
 
     pub fn extract_audit_records(&self, cat: &QbwCatalogSummary) -> Vec<QbwAuditRecord> {
@@ -658,7 +793,7 @@ impl FastQbwStore {
 /// Inspects a `.qbw` company file read-only without verifying user password credentials.
 pub fn inspect_qbw_read_only(path: &Path) -> Result<QbwLoginResult, String> {
     let fast = FastQbwStore::open_read_only(path)?;
-    let cat = fast.scan_catalog_single_pass(Some(1_500))?;
+    let cat = fast.scan_catalog_single_pass(Some(DEFAULT_CATALOG_SCAN_PAGES))?;
     let sysinfo = fast.read_cf_sysinfo(&cat);
     let isys_users = fast.read_isysuser_accounts(&cat);
     let qb_users: Vec<String> = isys_users
@@ -694,7 +829,8 @@ pub fn inspect_qbw_read_only(path: &Path) -> Result<QbwLoginResult, String> {
     })
 }
 
-/// Cryptographically authenticates `(username, password)` against SQL Anywhere 17 `ISYSUSER` SHA-256 hashes.
+/// Cryptographically authenticates `(username, password)` against SQL Anywhere 17 `ISYSUSER` SHA-256 hashes,
+/// with Windows AD domain credential verification (`LogonUserW`) fallback for domain users.
 pub fn verify_qbw_user_login(
     path: &Path,
     username: &str,
@@ -702,13 +838,18 @@ pub fn verify_qbw_user_login(
 ) -> Result<QbwLoginResult, String> {
     let user = username.trim();
     if user.is_empty() {
-        return Err("Enter your QuickBooks User Name before signing in.".into());
+        return Err("Enter your QuickBooks or Windows domain User Name before signing in.".into());
     }
     let fast = FastQbwStore::open_read_only(path)?;
-    let cat = fast.scan_catalog_single_pass(Some(1_500))?;
+    let cat = fast.scan_catalog_single_pass(Some(DEFAULT_CATALOG_SCAN_PAGES))?;
     let sysinfo = fast.read_cf_sysinfo(&cat);
     let isys_users = fast.read_isysuser_accounts(&cat);
-    let encoded_input = encode_qb_username(user);
+    let bare_sam = user
+        .split_once('\\')
+        .map(|(_, s)| s.trim())
+        .or_else(|| user.split_once('@').map(|(s, _)| s.trim()))
+        .unwrap_or(user);
+    let encoded_input = encode_qb_username(bare_sam);
 
     let known_users: Vec<String> = isys_users
         .iter()
@@ -716,40 +857,71 @@ pub fn verify_qbw_user_login(
         .map(|u| u.display_username.clone())
         .collect();
 
-    let matched = isys_users
-        .iter()
-        .find(|u| {
-            u.db_username.eq_ignore_ascii_case(&encoded_input)
-                || u.display_username.eq_ignore_ascii_case(user)
-                || u.db_username.eq_ignore_ascii_case(user)
-        })
-        .ok_or_else(|| {
-            format!(
-                "QuickBooks user '{}' was not found in ISYSUSER for '{}' ({} accounts indexed).",
-                user,
-                path.display(),
-                known_users.len()
-            )
-        })?;
+    let matched = isys_users.iter().find(|u| {
+        u.db_username.eq_ignore_ascii_case(&encoded_input)
+            || u.display_username.eq_ignore_ascii_case(user)
+            || u.display_username.eq_ignore_ascii_case(bare_sam)
+            || u.db_username.eq_ignore_ascii_case(user)
+    });
 
-    let auth_method = match &matched.password_blob {
-        Some(blob) => {
-            if !verify_sa17_password(&matched.db_username, password, blob) {
-                return Err(format!(
-                    "Invalid password for QuickBooks user '{}' (SA17 ISYSUSER SHA-256 verification failed).",
-                    matched.display_username
-                ));
+    let (resolved_username, auth_method) = match matched {
+        Some(m) => match &m.password_blob {
+            Some(blob) if verify_sa17_password(&m.db_username, password, blob) => (
+                m.display_username.clone(),
+                "SA17 ISYSUSER SHA-256 Verified".to_string(),
+            ),
+            None if !m.password_unparsed && password.is_empty() => (
+                m.display_username.clone(),
+                "SA17 ISYSUSER (No Password Set)".to_string(),
+            ),
+            _ => {
+                if !password.is_empty() {
+                    if let Ok(ad_id) = verify_windows_domain_logon(user, password) {
+                        (
+                            m.display_username.clone(),
+                            format!("Windows AD Verified ({ad_id} -> QB '{}')", m.display_username),
+                        )
+                    } else {
+                        return Err(format!(
+                            "Invalid password for '{}' (both SA17 ISYSUSER SHA-256 and Windows AD verification failed).",
+                            m.display_username
+                        ));
+                    }
+                } else if m.password_unparsed {
+                    return Err(format!(
+                        "Account '{}' has an unsupported SA17 password hash format; sign in with your Windows domain password.",
+                        m.display_username
+                    ));
+                } else {
+                    return Err(format!(
+                        "Invalid password for QuickBooks user '{}' (SA17 ISYSUSER SHA-256 verification failed).",
+                        m.display_username
+                    ));
+                }
             }
-            "SA17 ISYSUSER SHA-256 Verified".to_string()
-        }
+        },
         None => {
             if !password.is_empty() {
+                if let Ok(ad_id) = verify_windows_domain_logon(user, password) {
+                    (
+                        ad_id.clone(),
+                        format!("Windows AD Domain Verified ({ad_id})"),
+                    )
+                } else {
+                    return Err(format!(
+                        "User '{}' was not found in ISYSUSER ({} accounts indexed) and Windows AD sign-in failed.",
+                        user,
+                        known_users.len()
+                    ));
+                }
+            } else {
                 return Err(format!(
-                    "Invalid password for QuickBooks user '{}' (account has empty SA17 password).",
-                    matched.display_username
+                    "QuickBooks user '{}' was not found in ISYSUSER for '{}' ({} accounts indexed).",
+                    user,
+                    path.display(),
+                    known_users.len()
                 ));
             }
-            "SA17 ISYSUSER (No Password Set)".to_string()
         }
     };
 
@@ -772,7 +944,7 @@ pub fn verify_qbw_user_login(
         .to_string();
 
     Ok(QbwLoginResult {
-        username: matched.display_username.clone(),
+        username: resolved_username.clone(),
         company_name,
         edition,
         user_count_in_file,
@@ -780,15 +952,15 @@ pub fn verify_qbw_user_login(
         password_verified: true,
         auth_method: auth_method.clone(),
         note: format!(
-            "Authenticated QuickBooks user '{}' via {} ({} total accounts in ISYSUSER; read-only SA17 mode).",
-            matched.display_username, auth_method, user_count_in_file
+            "Authenticated '{}' via {} ({} total accounts in ISYSUSER; read-only SA17 mode).",
+            resolved_username, auth_method, user_count_in_file
         ),
     })
 }
 
 pub fn extract_qbw_dataset(path: &Path) -> Result<QbwExtractedDataset, String> {
     let fast = FastQbwStore::open_read_only(path)?;
-    let cat = fast.scan_catalog_single_pass(Some(1_500))?;
+    let cat = fast.scan_catalog_single_pass(Some(DEFAULT_CATALOG_SCAN_PAGES))?;
     let sysinfo = fast.read_cf_sysinfo(&cat);
     let qbw_users = fast.list_qbw_users(&cat, &sysinfo);
 
@@ -1467,24 +1639,41 @@ pub fn extract_qbw_dataset(path: &Path) -> Result<QbwExtractedDataset, String> {
 
 /// Runs IEEE CRC-32 (`verify_raw_page_crc`) across allocated pages up to `max_pages` (for QuickBooks Verify Data parity).
 pub fn verify_qbw_crc_integrity(path: &Path, max_pages: Option<u64>) -> Result<(u64, u64), String> {
-    let store = PageStore::open(path)
-        .map_err(|e| format!("PageStore::open '{}': {e}", path.display()))?;
+    let store = PagedQbwFile::open_read_only(path)?;
     let total = store.page_count();
     let limit = max_pages.map(|m| m.min(total)).unwrap_or(total);
+    let ps = store.page_size();
     let mut checked = 0u64;
     let mut failures = 0u64;
-    for pn in 1..limit {
-        let Ok(page) = store.page(pn) else {
-            failures += 1;
+    const BATCH_PAGES: u64 = 256;
+    let mut start = 1u64;
+    while start < limit {
+        let count = BATCH_PAGES.min(limit - start);
+        let Ok(chunk) = store.read_pages_batch(start, count) else {
+            failures += count;
+            start += count;
             continue;
         };
-        if page.is_unallocated() {
-            continue;
+        for idx in 0..count {
+            let pn = start + idx;
+            let s = (idx as usize) * ps;
+            let raw = &chunk[s..s + ps];
+            if raw.iter().all(|&b| b == 0) {
+                continue;
+            }
+            let Ok(page) = Page::from_bytes(pn, raw) else {
+                failures += 1;
+                continue;
+            };
+            if page.is_unallocated() {
+                continue;
+            }
+            checked += 1;
+            if !verify_raw_page_crc(raw) {
+                failures += 1;
+            }
         }
-        checked += 1;
-        if !verify_raw_page_crc(page.bytes()) {
-            failures += 1;
-        }
+        start += count;
     }
     Ok((checked, failures))
 }

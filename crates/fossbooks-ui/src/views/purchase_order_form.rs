@@ -1,4 +1,4 @@
-use crate::client::{AppSnapshot, BackendBridge};
+use crate::client::{AppSnapshot, BackendBridge, TXNS_PAGE};
 use crate::theme::QbPalette;
 use chrono::Utc;
 use egui::{RichText, Stroke};
@@ -72,7 +72,7 @@ pub fn render_purchase_orders(
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Refresh POs").clicked() {
-                        bridge.send(RpcRequest::ListPurchaseOrders(Default::default()));
+                        bridge.send(RpcRequest::ListPurchaseOrders(TXNS_PAGE));
                     }
                     if let Some(po) = snap.purchase_orders.get(state.selected_idx).or_else(|| snap.purchase_orders.first()) {
                         if ui.button("Print PO...").clicked() {
@@ -257,7 +257,11 @@ pub fn render_purchase_orders(
                                             amount: amt,
                                             taxable: false,
                                             lot_number: String::new(),
-                                            site_name: "Main Warehouse Cooler 1".into(),
+                                            site_name: snap
+                                                .sites
+                                                .first()
+                                                .map(|s| s.name.clone())
+                                                .unwrap_or_default(),
                                             invoiced_qty_millis: 0,
                                             class_name: "Wholesale".into(),
                                         }],
@@ -265,7 +269,7 @@ pub fn render_purchase_orders(
                                         is_received_full: false,
                                     };
                                     bridge.send(RpcRequest::SavePurchaseOrder(po));
-                                    bridge.send(RpcRequest::ListPurchaseOrders(Default::default()));
+                                    bridge.send(RpcRequest::ListPurchaseOrders(TXNS_PAGE));
                                     bridge.send(RpcRequest::GetMetrics);
                                 }
                             }

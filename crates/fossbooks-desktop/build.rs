@@ -23,8 +23,8 @@ fn main() {
     let rc = format!(
         r#"1 ICON "{ico_rc}"
 1 VERSIONINFO
-FILEVERSION 27,1,4,0
-PRODUCTVERSION 27,1,4,0
+FILEVERSION 27,1,10,0
+PRODUCTVERSION 27,1,10,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -37,11 +37,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Falcon Technix\0"
       VALUE "FileDescription", "FOSSBooks 64-bit Desktop Client\0"
-      VALUE "FileVersion", "27.001.004\0"
+      VALUE "FileVersion", "27.001.010\0"
       VALUE "InternalName", "fossbooks.exe\0"
       VALUE "OriginalFilename", "fossbooks.exe\0"
       VALUE "ProductName", "FOSSBooks 27 Enterprise\0"
-      VALUE "ProductVersion", "27.001.004\0"
+      VALUE "ProductVersion", "27.001.010\0"
     END
   END
   BLOCK "VarFileInfo"

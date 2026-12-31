@@ -186,12 +186,12 @@ impl DbManagerApp {
         let parent = fbw_path.parent().unwrap_or_else(|| Path::new("."));
         let sibling_keys = parent.join("keys");
         let backup_dir = parent.join("backup");
-        if sibling_keys.join("urd-master.key").exists() {
+        if sibling_keys.join(fossbooks_urd::SEALED_FILE_NAME).exists() {
             return (sibling_keys, backup_dir);
         }
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let app_keys = Path::new(&local).join("FOSSBooks").join("keys");
-            if app_keys.join("urd-master.key").exists() {
+            if app_keys.join(fossbooks_urd::SEALED_FILE_NAME).exists() {
                 return (app_keys, backup_dir);
             }
         }

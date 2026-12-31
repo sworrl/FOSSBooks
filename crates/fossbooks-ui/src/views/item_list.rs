@@ -1,10 +1,12 @@
-use crate::client::{AppSnapshot, BackendBridge};
+use crate::client::{AppSnapshot, BackendBridge, ITEMS_PAGE};
 use crate::theme::QbPalette;
 use chrono::Utc;
 use egui::{CornerRadius, RichText, Stroke};
 use egui_extras::{Column, TableBuilder};
 use fossbooks_core::reports::ReportKind;
-use fossbooks_core::{BuildAssembly, InventoryAdjustment, Item, ItemKind, Money, TxnHeader, TxnKind};
+use fossbooks_core::{
+    AccountType, BuildAssembly, InventoryAdjustment, Item, ItemKind, Money, TxnHeader, TxnKind,
+};
 use fossbooks_proto::RpcRequest;
 use std::collections::BTreeMap;
 
@@ -70,12 +72,12 @@ impl Default for ItemListState {
             edit_reorder: "10".into(),
             adjust_modal_open: false,
             adj_qty_diff: "-1.0".into(),
-            adj_site: "Main Warehouse Cooler 1".into(),
-            adj_acct_id: "acct-cogs".into(),
+            adj_site: String::new(),
+            adj_acct_id: String::new(),
             adj_memo: "Cycle count / shrinkage adjustment".into(),
             build_modal_open: false,
             build_qty: "5".into(),
-            build_site: "Main Warehouse Cooler 1".into(),
+            build_site: String::new(),
             build_mark_pending: false,
         }
     }
@@ -93,6 +95,25 @@ pub fn render_item_list(
     bridge: &mut dyn BackendBridge,
     pal: &QbPalette,
 ) -> ItemListAction {
+    if state.adj_site.is_empty() {
+        if let Some(s) = snap.sites.first() {
+            state.adj_site = s.name.clone();
+        }
+    }
+    if state.build_site.is_empty() {
+        if let Some(s) = snap.sites.first() {
+            state.build_site = s.name.clone();
+        }
+    }
+    if state.adj_acct_id.is_empty() {
+        state.adj_acct_id = snap
+            .accounts
+            .iter()
+            .find(|a| a.account_type == AccountType::CostOfGoodsSold)
+            .or_else(|| snap.accounts.iter().find(|a| a.account_type == AccountType::Expense))
+            .map(|a| a.list_id.clone())
+            .unwrap_or_else(|| "acct-cogs".into());
+    }
     let mut act = ItemListAction::None;
     let q = state.filter.to_ascii_lowercase();
     let rows: Vec<_> = snap
@@ -229,7 +250,7 @@ pub fn render_item_list(
                             }
                             ui.separator();
                             if ui.button("Refresh Item List").clicked() {
-                                bridge.send(RpcRequest::ListItems(Default::default()));
+                                bridge.send(RpcRequest::ListItems(ITEMS_PAGE));
                                 ui.close_menu();
                             }
                         });
@@ -251,7 +272,7 @@ pub fn render_item_list(
                                 ui.close_menu();
                             }
                             if ui.button("Refresh Inventory Quantities").clicked() {
-                                bridge.send(RpcRequest::ListItems(Default::default()));
+                                bridge.send(RpcRequest::ListItems(ITEMS_PAGE));
                                 ui.close_menu();
                             }
                         });
@@ -396,11 +417,33 @@ pub fn render_item_list(
                         if it.purchase_desc.is_empty() {
                             it.purchase_desc = it.sales_desc.clone();
                         }
+                        if it.list_id.is_empty() {
+                            if let Some(a) = snap
+                                .accounts
+                                .iter()
+                                .find(|a| a.account_type == AccountType::Income)
+                            {
+                                it.income_account_id = a.list_id.clone();
+                            }
+                            if let Some(a) = snap
+                                .accounts
+                                .iter()
+                                .find(|a| a.account_type == AccountType::CostOfGoodsSold)
+                            {
+                                it.cogs_account_id = a.list_id.clone();
+                            }
+                            if let Some(a) = snap.accounts.iter().find(|a| {
+                                a.account_type == AccountType::OtherCurrentAsset
+                                    && a.name.to_ascii_lowercase().contains("inventory")
+                            }) {
+                                it.asset_account_id = a.list_id.clone();
+                            }
+                        }
                         it.purchase_cost = Money::from_str_dollars(&state.edit_cost).unwrap_or(Money::ZERO);
                         it.sales_price = Money::from_str_dollars(&state.edit_price).unwrap_or(Money::ZERO);
                         it.reorder_point_millis = ((state.edit_reorder.trim().parse::<f64>().unwrap_or(10.0)) * 1000.0).round() as i64;
                         bridge.send(RpcRequest::SaveItem(it));
-                        bridge.send(RpcRequest::ListItems(Default::default()));
+                        bridge.send(RpcRequest::ListItems(ITEMS_PAGE));
                         state.edit_modal_open = false;
                     }
                     if ui.button("Cancel").clicked() {
@@ -475,7 +518,7 @@ pub fn render_item_list(
                                     value_change: val_chg,
                                 };
                                 bridge.send(RpcRequest::AdjustInventory(adj));
-                                bridge.send(RpcRequest::ListItems(Default::default()));
+                                bridge.send(RpcRequest::ListItems(ITEMS_PAGE));
                                 bridge.send(RpcRequest::ListAccounts);
                                 state.adjust_modal_open = false;
                             }
@@ -554,7 +597,7 @@ pub fn render_item_list(
                                     mark_pending: state.build_mark_pending,
                                 };
                                 bridge.send(RpcRequest::BuildAssembly(build));
-                                bridge.send(RpcRequest::ListItems(Default::default()));
+                                bridge.send(RpcRequest::ListItems(ITEMS_PAGE));
                                 state.build_modal_open = false;
                             }
                         }

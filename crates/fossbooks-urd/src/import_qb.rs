@@ -391,7 +391,7 @@ pub fn import_iif_file(
     path: &Path,
     actor: &str,
 ) -> Result<QbImportReport, UrdError> {
-    let raw = fs::read_to_string(path)?;
+    let raw = read_text_utf8_or_cp1252(path)?;
     let mut headers: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut rep = QbImportReport {
         source_format: format!("QuickBooks IIF ({})", path.file_name().and_then(|s| s.to_str()).unwrap_or("file.iif")),
@@ -607,6 +607,21 @@ fn xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     out
 }
 
+fn read_text_utf8_or_cp1252(path: &Path) -> Result<String, UrdError> {
+    let bytes = fs::read(path)?;
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            let raw = e.into_bytes();
+            let mut out = String::with_capacity(raw.len());
+            for b in raw {
+                out.push(b as char);
+            }
+            Ok(out)
+        }
+    }
+}
+
 fn xml_tag(block: &str, tag: &str) -> String {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
@@ -617,7 +632,13 @@ fn xml_tag(block: &str, tag: &str) -> String {
     let Some(e) = rest.find(&close) else {
         return String::new();
     };
-    rest[..e].trim().replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+    rest[..e]
+        .trim()
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 pub fn import_qbxml_file(
@@ -625,7 +646,7 @@ pub fn import_qbxml_file(
     path: &Path,
     actor: &str,
 ) -> Result<QbImportReport, UrdError> {
-    let xml = fs::read_to_string(path)?;
+    let xml = read_text_utf8_or_cp1252(path)?;
     let mut rep = QbImportReport {
         source_format: format!("QBXML ({})", path.file_name().and_then(|s| s.to_str()).unwrap_or("export.xml")),
         ..Default::default()

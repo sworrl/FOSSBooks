@@ -66,8 +66,8 @@ impl Sa17HeaderInfo {
             let sectors = ps / 512;
             for si in 0..sectors {
                 let skip_tail = if si == sectors - 1 { 16 } else { 0 };
-                let key = -(base_key.wrapping_add(si as u32) as i32);
-                sa17_scramble(&mut p[si * 512..(si + 1) * 512], 0, skip_tail, key);
+                let key = base_key.wrapping_add(si as u32);
+                sa17_scramble_u32(&mut p[si * 512..(si + 1) * 512], 0, skip_tail, key, true);
             }
         }
         swap_sa17_header_trailer(&mut p);
@@ -101,8 +101,8 @@ impl Sa17HeaderInfo {
             let sectors = ps / 512;
             for si in 0..sectors {
                 let skip_tail = if si == sectors - 1 { 16 } else { 0 };
-                let key = base_key.wrapping_add(si as u32) as i32;
-                sa17_scramble(&mut p[si * 512..(si + 1) * 512], 0, skip_tail, key);
+                let key = base_key.wrapping_add(si as u32);
+                sa17_scramble_u32(&mut p[si * 512..(si + 1) * 512], 0, skip_tail, key, false);
             }
         }
         stamp_raw_page_crc(&mut p);
@@ -202,18 +202,23 @@ pub fn stamp_raw_page_crc(raw: &mut [u8]) {
 }
 
 /// Exact SQL Anywhere 17 Simple Obfuscation permutation + additive cipher (`dbserv17.dll` `0x2075fcb0`).
-/// Positive `key` obfuscates (write path); negative `key` deobfuscates (read path).
-pub fn sa17_scramble(buf: &mut [u8], skip_head: usize, skip_tail: usize, key: i32) {
+/// Explicit unsigned key + `decrypt` direction avoids sign-bit inversion when `key >= 0x8000_0000`.
+pub fn sa17_scramble_u32(
+    buf: &mut [u8],
+    skip_head: usize,
+    skip_tail: usize,
+    k: u32,
+    decrypt: bool,
+) {
     let size = buf.len();
     if size == 0 || !size.is_power_of_two() || skip_head + skip_tail >= size {
         return;
     }
-    let k = key.unsigned_abs();
     let mut bl = (k & 0xFF) as u8;
     let bpl = (((k >> 8) & 0xFF) | 1) as u8;
     let mut stride = ((((k >> 16) + bl as u32) & 0xFFFF) | 1) as u16;
 
-    if key < 0 {
+    if decrypt {
         let r9 = skip_head + skip_tail;
         stride = stride.wrapping_neg();
         let cl: u8 = if size < 0x100 {
@@ -244,6 +249,12 @@ pub fn sa17_scramble(buf: &mut [u8], skip_head: usize, skip_tail: usize, key: i3
     buf[rdi as usize] = saved.wrapping_add(bl);
 }
 
+/// Legacy signed-key wrapper around `sa17_scramble_u32`.
+/// Positive `key` obfuscates (write path); negative `key` deobfuscates (read path).
+pub fn sa17_scramble(buf: &mut [u8], skip_head: usize, skip_tail: usize, key: i32) {
+    sa17_scramble_u32(buf, skip_head, skip_tail, key.unsigned_abs(), key < 0);
+}
+
 /// Swaps the 12 header/trailer bytes (`0x06..0x10` <-> `ps-0x0e..ps-0x04` and `0x12..0x14` <-> `ps-0x10..ps-0x0e`).
 pub fn swap_sa17_header_trailer(page: &mut [u8]) {
     let ps = page.len();
@@ -263,15 +274,18 @@ pub fn encode_qb_username(username: &str) -> String {
     hex::encode(username.as_bytes())
 }
 
-/// Decodes a lowercase hex-encoded QuickBooks `ISYSUSER.user_name` back to UTF-8 if valid.
+/// Decodes a hex-encoded QuickBooks `ISYSUSER.user_name` back to UTF-8 if valid.
 pub fn decode_qb_username(db_username: &str) -> Option<String> {
     let s = db_username.trim();
-    if s.len() < 4 || s.len() % 2 != 0 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if s.len() < 2
+        || s.len() % 2 != 0
+        || !s.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
     let bytes = hex::decode(s).ok()?;
     let decoded = String::from_utf8(bytes).ok()?;
-    if decoded.chars().any(|c| c.is_control()) {
+    if decoded.is_empty() || decoded.chars().any(|c| c.is_control()) {
         return None;
     }
     Some(decoded)
@@ -363,15 +377,24 @@ mod tests {
         }
         // Preserve trailing 16 bytes for skip_tail=16 test
         let trailer = original[496..512].to_vec();
-        for key in [1i32, 0x0EBA_D411u32 as i32, 0x1234_5678u32 as i32, 0x00FF_0100] {
+        for key in [
+            0u32,
+            1u32,
+            0x0EBA_D411u32,
+            0x1234_5678u32,
+            0x00FF_0100u32,
+            0x8000_0000u32,
+            0xDEAD_BEEFu32,
+            0xFFFF_FFFFu32,
+        ] {
             for skip_tail in [0usize, 16usize] {
                 let mut buf = original;
-                sa17_scramble(&mut buf, 0, skip_tail, key);
+                sa17_scramble_u32(&mut buf, 0, skip_tail, key, false);
                 assert_ne!(buf, original, "expected scramble to mutate buffer");
                 if skip_tail == 16 {
                     assert_eq!(&buf[496..512], trailer.as_slice());
                 }
-                sa17_scramble(&mut buf, 0, skip_tail, -key);
+                sa17_scramble_u32(&mut buf, 0, skip_tail, key, true);
                 assert_eq!(buf, original, "roundtrip failed for key=0x{key:08x} skip_tail={skip_tail}");
             }
         }

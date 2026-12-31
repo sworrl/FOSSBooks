@@ -40,9 +40,16 @@ pub fn render_employee_center(
 ) -> EmployeeAction {
     let mut act = EmployeeAction::None;
 
-    if !state.cfg_loaded && !snap.directory_config.ad_domain.is_empty() {
+    let cfg_has_data = !snap.directory_config.ad_domain.is_empty()
+        || !snap.directory_config.entra_tenant_id.is_empty()
+        || !snap.directory_config.entra_client_id.is_empty()
+        || snap.directory_config.ad_enabled
+        || snap.directory_config.entra_enabled;
+    if !state.cfg_loaded && cfg_has_data {
         state.cfg_draft = snap.directory_config.clone();
         state.cfg_loaded = true;
+    } else if !snap.directory_config.entra_signed_in_user.is_empty() {
+        state.cfg_draft.entra_signed_in_user = snap.directory_config.entra_signed_in_user.clone();
     }
 
     // Build effective list from unified directory users (with fallback to legacy employees)

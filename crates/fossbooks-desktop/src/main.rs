@@ -10,10 +10,12 @@ use fossbooks_core::{
     HandoffStatus, SharedRecordKind, SharedRecordRef, WriteMode, FOSSBOOKS_VERSION,
 };
 use fossbooks_proto::rpc::SessionRole;
-use fossbooks_proto::{encode_frame, ClientTransportKind, RpcEnvelope, RpcRequest, RpcResponse};
+use fossbooks_proto::{
+    encode_frame, ClientTransportKind, RpcEnvelope, RpcRequest, RpcResponse, MAX_RPC_FRAME_BYTES,
+};
 use fossbooks_ui::theme::ThemeMode;
 use fossbooks_ui::views::OpenTab;
-use fossbooks_ui::{BackendBridge, FossBooksApp, LocalDemoBridge};
+use fossbooks_ui::{BackendBridge, DisconnectedBridge, FossBooksApp, LocalDemoBridge};
 use piparr_live::{PiparrLiveBridge, DEFAULT_PIPARR_URL};
 use std::path::PathBuf;
 use std::sync::{
@@ -50,7 +52,7 @@ impl BackendBridge for NativeRpcBridge {
     }
 
     fn set_repaint_ctx(&mut self, ctx: egui::Context) {
-        *self.repaint_ctx.lock().unwrap() = Some(ctx);
+        *self.repaint_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
     }
 
     fn send(&mut self, req: RpcRequest) {
@@ -75,6 +77,14 @@ pub(crate) enum Endpoint {
 }
 
 pub(crate) fn try_connect_bridge(endpoint: Endpoint, kind: ClientTransportKind) -> Option<NativeRpcBridge> {
+    try_connect_bridge_authenticated(endpoint, kind, None)
+}
+
+pub(crate) fn try_connect_bridge_authenticated(
+    endpoint: Endpoint,
+    kind: ClientTransportKind,
+    auth_creds: Option<(String, String)>,
+) -> Option<NativeRpcBridge> {
     let (req_tx, req_rx) = mpsc::channel::<RpcRequest>();
     let (resp_tx, resp_rx) = mpsc::channel::<RpcResponse>();
     let (ready_tx, ready_rx) = mpsc::channel::<bool>();
@@ -82,10 +92,13 @@ pub(crate) fn try_connect_bridge(endpoint: Endpoint, kind: ClientTransportKind) 
     let repaint_worker = repaint_ctx.clone();
 
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap();
+        else {
+            let _ = ready_tx.send(false);
+            return;
+        };
         rt.block_on(async move {
             let mut stream: Box<dyn AsyncStream> = match endpoint {
                 #[cfg(windows)]
@@ -108,21 +121,110 @@ pub(crate) fn try_connect_bridge(endpoint: Endpoint, kind: ClientTransportKind) 
                         }
                     }
                 }
-                Endpoint::Tcp(addr) => match tokio::net::TcpStream::connect(&addr).await {
-                    Ok(s) => Box::new(s),
-                    Err(_) => {
+                Endpoint::Tcp(addr) => {
+                    let clean = addr.trim().strip_prefix("tcp://").unwrap_or(addr.trim());
+                    match tokio::time::timeout(
+                        Duration::from_secs(4),
+                        tokio::net::TcpStream::connect(clean),
+                    )
+                    .await
+                    {
+                        Ok(Ok(s)) => Box::new(s),
+                        _ => {
+                            let _ = ready_tx.send(false);
+                            return;
+                        }
+                    }
+                }
+            };
+
+            let session_id = format!("desktop-{}", uuid::Uuid::new_v4());
+            let actor = auth_creds
+                .as_ref()
+                .map(|(u, _)| u.clone())
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or_else(|| {
+                    std::env::var("USERNAME")
+                        .or_else(|_| std::env::var("USER"))
+                        .unwrap_or_else(|_| "operator".into())
+                });
+            let mut seq = 0u64;
+
+            if let Some((username, password)) = auth_creds {
+                seq += 1;
+                let auth_env = RpcEnvelope {
+                    request_id: seq,
+                    actor: actor.clone(),
+                    session_id: session_id.clone(),
+                    auth: None,
+                    payload: RpcRequest::AuthenticateUser { username, password },
+                };
+                let Ok(frame) = encode_frame(&auth_env) else {
+                    let _ = ready_tx.send(false);
+                    return;
+                };
+                if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err() {
+                    let _ = ready_tx.send(false);
+                    return;
+                }
+                let mut lbuf = [0u8; 4];
+                if tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut lbuf))
+                    .await
+                    .map_or(true, |r| r.is_err())
+                {
+                    let _ = ready_tx.send(false);
+                    return;
+                }
+                let len = u32::from_le_bytes(lbuf) as usize;
+                if len == 0 || len > MAX_RPC_FRAME_BYTES {
+                    let _ = ready_tx.send(false);
+                    return;
+                }
+                let mut rbuf = vec![0u8; len];
+                if tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut rbuf))
+                    .await
+                    .map_or(true, |r| r.is_err())
+                {
+                    let _ = ready_tx.send(false);
+                    return;
+                }
+                match serde_json::from_slice::<RpcResponse>(&rbuf) {
+                    Ok(RpcResponse::AuthenticatedUser(_)) => {}
+                    _ => {
                         let _ = ready_tx.send(false);
                         return;
                     }
-                },
-            };
+                }
+                // Register presence in server session table immediately after auth
+                seq += 1;
+                let hb_env = RpcEnvelope {
+                    request_id: seq,
+                    actor: actor.clone(),
+                    session_id: session_id.clone(),
+                    auth: None,
+                    payload: RpcRequest::Heartbeat {
+                        username: actor.clone(),
+                        workstation: std::env::var("COMPUTERNAME")
+                            .unwrap_or_else(|_| "WORKSTATION".into()),
+                        transport: kind,
+                        active_view: "Home".into(),
+                    },
+                };
+                if let Ok(hb_frame) = encode_frame(&hb_env) {
+                    if stream.write_all(&hb_frame).await.is_ok() && stream.flush().await.is_ok() {
+                        let mut hl = [0u8; 4];
+                        if stream.read_exact(&mut hl).await.is_ok() {
+                            let hlen = u32::from_le_bytes(hl) as usize;
+                            if hlen > 0 && hlen <= MAX_RPC_FRAME_BYTES {
+                                let mut hbuf = vec![0u8; hlen];
+                                let _ = stream.read_exact(&mut hbuf).await;
+                            }
+                        }
+                    }
+                }
+            }
 
             let _ = ready_tx.send(true);
-            let session_id = format!("desktop-{}", uuid::Uuid::new_v4());
-            let actor = std::env::var("USERNAME")
-                .or_else(|_| std::env::var("USER"))
-                .unwrap_or_else(|_| "operator".into());
-            let mut seq = 0u64;
 
             while let Ok(req) = req_rx.recv() {
                 seq += 1;
@@ -137,20 +239,41 @@ pub(crate) fn try_connect_bridge(endpoint: Endpoint, kind: ClientTransportKind) 
                     continue;
                 };
                 if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err() {
+                    let _ = resp_tx.send(RpcResponse::Error {
+                        code: 503,
+                        message: "Disconnected from FOSSBooks DB server.".into(),
+                    });
+                    if let Some(ctx) = repaint_worker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        ctx.request_repaint();
+                    }
                     break;
                 }
                 let mut lbuf = [0u8; 4];
                 if stream.read_exact(&mut lbuf).await.is_err() {
+                    let _ = resp_tx.send(RpcResponse::Error {
+                        code: 503,
+                        message: "Connection closed by FOSSBooks DB server.".into(),
+                    });
+                    if let Some(ctx) = repaint_worker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        ctx.request_repaint();
+                    }
                     break;
                 }
                 let len = u32::from_le_bytes(lbuf) as usize;
+                if len == 0 || len > MAX_RPC_FRAME_BYTES {
+                    let _ = resp_tx.send(RpcResponse::Error {
+                        code: 413,
+                        message: format!("Server frame size {len} exceeded {MAX_RPC_FRAME_BYTES}-byte limit."),
+                    });
+                    break;
+                }
                 let mut rbuf = vec![0u8; len];
                 if stream.read_exact(&mut rbuf).await.is_err() {
                     break;
                 }
                 if let Ok(resp) = serde_json::from_slice::<RpcResponse>(&rbuf) {
                     let _ = resp_tx.send(resp);
-                    if let Some(ctx) = repaint_worker.lock().unwrap().as_ref() {
+                    if let Some(ctx) = repaint_worker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                         ctx.request_repaint();
                     }
                 }
@@ -158,7 +281,7 @@ pub(crate) fn try_connect_bridge(endpoint: Endpoint, kind: ClientTransportKind) 
         });
     });
 
-    match ready_rx.recv() {
+    match ready_rx.recv_timeout(Duration::from_secs(12)) {
         Ok(true) => Some(NativeRpcBridge {
             kind,
             tx: req_tx,
@@ -777,7 +900,12 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    let bridge: Box<dyn BackendBridge> = if standalone {
+    let start_on_company_select =
+        !standalone && !smoke_test && screenshot_dir.is_none() && piparr_url.trim().is_empty();
+
+    let bridge: Box<dyn BackendBridge> = if start_on_company_select {
+        Box::new(DisconnectedBridge::default())
+    } else if standalone {
         Box::new(LocalDemoBridge::default())
     } else if !local_db && !piparr_url.trim().is_empty() {
         if let Some(live) = PiparrLiveBridge::try_connect(&piparr_url, allow_live_writes) {
@@ -801,11 +929,20 @@ fn main() -> eframe::Result<()> {
         branding_dir.as_deref(),
         "FOSSBooks 27",
     );
-    let save_dir = branding_dir
-        .clone()
-        .or(discovered_dir.clone())
-        .unwrap_or_else(fossbooks_print::FormBranding::default_user_branding_dir);
+    let save_dir = if let Some(explicit) = branding_dir.clone() {
+        explicit
+    } else if let Some(ref d) = discovered_dir {
+        if is_dir_writable(d) {
+            d.clone()
+        } else {
+            fossbooks_print::FormBranding::default_user_branding_dir()
+        }
+    } else {
+        fossbooks_print::FormBranding::default_user_branding_dir()
+    };
+    let source_branding_dir = discovered_dir.clone();
     let email_company = discovered_branding.company_name.clone();
+    let app_display_name = discovered_branding.effective_app_name().to_string();
     let startup_defaults = startup_host::StartupDefaults {
         company_display_name: if !discovered_branding.default_company_display_name.trim().is_empty() {
             discovered_branding.default_company_display_name.trim().to_string()
@@ -821,9 +958,7 @@ fn main() -> eframe::Result<()> {
     let initial_branding = discovered_dir.map(|_| discovered_branding);
 
     let initial_theme = theme_override.unwrap_or(ThemeMode::Light);
-    let start_on_company_select =
-        !standalone && !smoke_test && screenshot_dir.is_none() && piparr_url.trim().is_empty();
-    let title = format!("FOSSBooks {} - Manufacturing & Wholesale", FOSSBOOKS_VERSION);
+    let title = format!("{app_display_name} ({FOSSBOOKS_VERSION})");
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)
         .with_decorations(false)
@@ -839,7 +974,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "FOSSBooks 27",
+        &app_display_name,
         options,
         Box::new(move |_cc| {
             let app = FossBooksApp::with_handles_full(
@@ -848,6 +983,7 @@ fn main() -> eframe::Result<()> {
                 Box::new(native_updater),
                 Box::new(printer::NativePrintHandle::with_branding(
                     save_dir,
+                    source_branding_dir,
                     email_company,
                 )),
                 Box::new(startup_host::NativeStartupHandle::with_defaults(
@@ -864,6 +1000,17 @@ fn main() -> eframe::Result<()> {
             )))
         }),
     )
+}
+
+fn is_dir_writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(format!(".fb_brand_probe_{}", std::process::id()));
+    match std::fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn connect_local_or_demo(pipe: String, tcp: String) -> Box<dyn BackendBridge> {

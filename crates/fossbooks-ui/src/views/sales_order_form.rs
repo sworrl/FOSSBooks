@@ -1,4 +1,4 @@
-use crate::client::{AppSnapshot, BackendBridge};
+use crate::client::{AppSnapshot, BackendBridge, TXNS_PAGE};
 use crate::icons::{paint_icon, QbIcon};
 use crate::theme::QbPalette;
 use crate::views::invoice_form::{DraftLine, InvoiceFormState};
@@ -58,6 +58,10 @@ pub fn render_sales_orders(
     pal: &QbPalette,
 ) -> SalesOrderAction {
     let mut act = SalesOrderAction::None;
+
+    if !snap.sales_orders.is_empty() && state.selected_idx >= snap.sales_orders.len() {
+        state.selected_idx = 0;
+    }
 
     if state.customer_id.is_empty() {
         if let Some(c) = snap.customers.first() {
@@ -321,8 +325,8 @@ pub fn render_sales_orders(
                                             po_number: state.po_number.clone(),
                                             terms_name: c.terms_name.clone(),
                                             sales_rep: c.sales_rep.clone(),
-                                            ship_via: "Company Fleet".into(),
-                                            fob: "Pittsburgh".into(),
+                                            ship_via: String::new(),
+                                            fob: String::new(),
                                             memo: state.memo.clone(),
                                             created_at: now,
                                             updated_at: now,
@@ -341,7 +345,11 @@ pub fn render_sales_orders(
                                             amount: amt,
                                             taxable: false,
                                             lot_number: String::new(),
-                                            site_name: "Main Warehouse Cooler 1".into(),
+                                            site_name: snap
+                                                .sites
+                                                .first()
+                                                .map(|s| s.name.clone())
+                                                .unwrap_or_default(),
                                             invoiced_qty_millis: 0,
                                             class_name: "Wholesale".into(),
                                         }],
@@ -351,7 +359,7 @@ pub fn render_sales_orders(
                                         is_manually_closed: false,
                                     };
                                     bridge.send(RpcRequest::SaveSalesOrder(so));
-                                    bridge.send(RpcRequest::ListSalesOrders(Default::default()));
+                                    bridge.send(RpcRequest::ListSalesOrders(TXNS_PAGE));
                                     bridge.send(RpcRequest::GetMetrics);
                                 }
                             }

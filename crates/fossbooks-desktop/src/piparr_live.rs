@@ -44,6 +44,7 @@ pub struct PiparrLiveBridge {
 pub struct HybridCompanyContext {
     pub company_name: String,
     pub signed_in_user: String,
+    pub auth_password: Option<String>,
     pub qbw_file_path: String,
     pub qbw_users: Vec<QbwIsysUser>,
     pub shared_urd_tcp: String,
@@ -150,15 +151,51 @@ impl PiparrLiveBridge {
                         if let Some(cached) = client
                             .invoice_detail_cache
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(|e| e.into_inner())
                             .get(&cache_key)
                             .cloned()
                         {
                             let _ = resp_tx.send(RpcResponse::InvoiceDetail(cached));
-                            if let Some(ctx) = repaint_worker.lock().unwrap().as_ref() {
+                            if let Some(ctx) = repaint_worker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                                 ctx.request_repaint();
                             }
                             continue;
+                        }
+
+                        // Check shared URD server or local URD store first so URD-posted invoices resolve cleanly
+                        if let Some(RpcResponse::InvoiceDetail(inv)) = client
+                            .shared_urd_call(RpcRequest::FetchInvoiceDetail {
+                                ref_number: ref_number.clone(),
+                                txn_id: txn_id.clone(),
+                            })
+                            .await
+                        {
+                            client
+                                .invoice_detail_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(cache_key, inv.clone());
+                            let _ = resp_tx.send(RpcResponse::InvoiceDetail(inv));
+                            if let Some(ctx) = repaint_worker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                                ctx.request_repaint();
+                            }
+                            continue;
+                        }
+                        if let Some(urd) = client.urd_store.as_ref() {
+                            if let Ok(Some(inv)) =
+                                urd.find_invoice_by_ref_or_id(&ref_number, txn_id.as_deref())
+                            {
+                                client
+                                    .invoice_detail_cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(cache_key, inv.clone());
+                                let _ = resp_tx.send(RpcResponse::InvoiceDetail(inv));
+                                if let Some(ctx) = repaint_worker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                                    ctx.request_repaint();
+                                }
+                                continue;
+                            }
                         }
 
                         let host_port = client.host_port.clone();
@@ -218,12 +255,15 @@ struct LiveWorker {
     read_only: bool,
     session_id: String,
     actor: String,
+    auth_password: Option<String>,
     company_display_name: String,
     qbw_file_path: String,
     qbw_users: Vec<QbwIsysUser>,
     qbw_fallback: Option<QbwExtractedDataset>,
     qbw_fallback_attempted: bool,
     shared_urd_tcp: String,
+    shared_urd_stream: Option<TcpStream>,
+    shared_urd_seq: u64,
     company_file: String,
     accounts_total: u64,
     cust_count: u64,
@@ -281,12 +321,15 @@ impl LiveWorker {
             read_only,
             session_id: format!("live-vpn-{}", uuid::Uuid::new_v4()),
             actor,
+            auth_password: company_ctx.auth_password,
             company_display_name,
             qbw_file_path: company_ctx.qbw_file_path,
             qbw_users: company_ctx.qbw_users,
             qbw_fallback: None,
             qbw_fallback_attempted: false,
             shared_urd_tcp: company_ctx.shared_urd_tcp,
+            shared_urd_stream: None,
+            shared_urd_seq: 0,
             company_file: String::new(),
             accounts_total: 0,
             cust_count: 0,
@@ -318,6 +361,120 @@ impl LiveWorker {
             mode: self.write_mode,
             note: self.write_mode.description().to_string(),
         }
+    }
+
+    async fn shared_urd_send_once(&mut self, payload: RpcRequest) -> Result<RpcResponse, ()> {
+        let addr = self
+            .shared_urd_tcp
+            .trim()
+            .strip_prefix("tcp://")
+            .unwrap_or(self.shared_urd_tcp.trim())
+            .to_string();
+        if addr.is_empty() {
+            return Err(());
+        }
+        if self.shared_urd_stream.is_none() {
+            let mut s = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            if let Some(pw) = self.auth_password.clone() {
+                self.shared_urd_seq += 1;
+                let auth_env = fossbooks_proto::RpcEnvelope {
+                    request_id: self.shared_urd_seq,
+                    actor: self.actor.clone(),
+                    session_id: self.session_id.clone(),
+                    auth: None,
+                    payload: RpcRequest::AuthenticateUser {
+                        username: self.actor.clone(),
+                        password: pw,
+                    },
+                };
+                let frame = fossbooks_proto::encode_frame(&auth_env).map_err(|_| ())?;
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    s.write_all(&frame).await?;
+                    s.flush().await
+                })
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+                let mut lbuf = [0u8; 4];
+                tokio::time::timeout(Duration::from_secs(8), s.read_exact(&mut lbuf))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                let len = u32::from_le_bytes(lbuf) as usize;
+                if len == 0 || len > fossbooks_proto::MAX_RPC_FRAME_BYTES {
+                    return Err(());
+                }
+                let mut rbuf = vec![0u8; len];
+                tokio::time::timeout(Duration::from_secs(8), s.read_exact(&mut rbuf))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                match serde_json::from_slice::<RpcResponse>(&rbuf) {
+                    Ok(RpcResponse::AuthenticatedUser(_)) => {}
+                    _ => return Err(()),
+                }
+            }
+            self.shared_urd_stream = Some(s);
+        }
+
+        let stream = self.shared_urd_stream.as_mut().ok_or(())?;
+        self.shared_urd_seq += 1;
+        let env = fossbooks_proto::RpcEnvelope {
+            request_id: self.shared_urd_seq,
+            actor: self.actor.clone(),
+            session_id: self.session_id.clone(),
+            auth: None,
+            payload,
+        };
+        let frame = fossbooks_proto::encode_frame(&env).map_err(|_| ())?;
+        if tokio::time::timeout(Duration::from_secs(10), async {
+            stream.write_all(&frame).await?;
+            stream.flush().await
+        })
+        .await
+        .map_or(true, |r| r.is_err())
+        {
+            self.shared_urd_stream = None;
+            return Err(());
+        }
+        let mut lbuf = [0u8; 4];
+        if tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut lbuf))
+            .await
+            .map_or(true, |r| r.is_err())
+        {
+            self.shared_urd_stream = None;
+            return Err(());
+        }
+        let len = u32::from_le_bytes(lbuf) as usize;
+        if len == 0 || len > fossbooks_proto::MAX_RPC_FRAME_BYTES {
+            self.shared_urd_stream = None;
+            return Err(());
+        }
+        let mut rbuf = vec![0u8; len];
+        if tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut rbuf))
+            .await
+            .map_or(true, |r| r.is_err())
+        {
+            self.shared_urd_stream = None;
+            return Err(());
+        }
+        serde_json::from_slice::<RpcResponse>(&rbuf).map_err(|_| {
+            self.shared_urd_stream = None;
+        })
+    }
+
+    async fn shared_urd_call(&mut self, payload: RpcRequest) -> Option<RpcResponse> {
+        if self.shared_urd_tcp.trim().is_empty() {
+            return None;
+        }
+        if let Ok(resp) = self.shared_urd_send_once(payload.clone()).await {
+            return Some(resp);
+        }
+        self.shared_urd_stream = None;
+        self.shared_urd_send_once(payload).await.ok()
     }
 
     fn ingest_cookies(&mut self, set_cookies: Vec<String>) {
@@ -828,21 +985,69 @@ impl LiveWorker {
                     let errs = st.get("total_errors").and_then(|v| v.as_u64()).unwrap_or(0);
                     self.total_ingested_rows = jobs.saturating_add(errs);
                 }
+                let urd_metrics = if let Some(RpcResponse::Metrics(m)) =
+                    self.shared_urd_call(RpcRequest::GetMetrics).await
+                {
+                    Some(m)
+                } else if urd_primary_dir()
+                    .map(|p| p.join("company.fbw").exists())
+                    .unwrap_or(false)
+                {
+                    self.ensure_urd_store()
+                        .ok()
+                        .and_then(|s| s.metrics().ok())
+                        .map(|m| StoreMetricsDto {
+                            company_name: m.company_name,
+                            edition: m.edition,
+                            account_count: m.account_count,
+                            customer_count: m.customer_count,
+                            vendor_count: m.vendor_count,
+                            item_count: m.item_count,
+                            invoice_count: m.invoice_count,
+                            sales_order_count: m.sales_order_count,
+                            purchase_order_count: m.purchase_order_count,
+                            journal_seq: m.journal_seq,
+                            audit_seq: m.audit_seq,
+                            file_bytes: m.file_bytes,
+                        })
+                } else {
+                    None
+                };
                 let metrics = StoreMetricsDto {
                     company_name: self.company_display_name.clone(),
                     edition: format!("FOSSBooks {} Live QB + URD", FOSSBOOKS_VERSION),
                     account_count: self
                         .accounts_total
-                        .max(self.entity_counts.get("account").copied().unwrap_or(0)),
-                    customer_count: self.cust_count,
-                    vendor_count: self.vendor_count,
-                    item_count: self.item_count,
-                    invoice_count: self.order_total,
-                    sales_order_count: 0,
-                    purchase_order_count: 0,
-                    journal_seq: self.batches_ingested,
-                    audit_seq: self.total_ingested_rows,
-                    file_bytes: 0,
+                        .max(self.entity_counts.get("account").copied().unwrap_or(0))
+                        .max(urd_metrics.as_ref().map(|m| m.account_count).unwrap_or(0)),
+                    customer_count: self
+                        .cust_count
+                        .max(urd_metrics.as_ref().map(|m| m.customer_count).unwrap_or(0)),
+                    vendor_count: self
+                        .vendor_count
+                        .max(urd_metrics.as_ref().map(|m| m.vendor_count).unwrap_or(0)),
+                    item_count: self
+                        .item_count
+                        .max(urd_metrics.as_ref().map(|m| m.item_count).unwrap_or(0)),
+                    invoice_count: self
+                        .order_total
+                        .max(urd_metrics.as_ref().map(|m| m.invoice_count).unwrap_or(0)),
+                    sales_order_count: urd_metrics.as_ref().map(|m| m.sales_order_count).unwrap_or(0),
+                    purchase_order_count: urd_metrics
+                        .as_ref()
+                        .map(|m| m.purchase_order_count)
+                        .unwrap_or(0),
+                    journal_seq: urd_metrics
+                        .as_ref()
+                        .map(|m| m.journal_seq)
+                        .filter(|&n| n > 0)
+                        .unwrap_or(self.batches_ingested),
+                    audit_seq: urd_metrics
+                        .as_ref()
+                        .map(|m| m.audit_seq)
+                        .filter(|&n| n > 0)
+                        .unwrap_or(self.total_ingested_rows),
+                    file_bytes: urd_metrics.as_ref().map(|m| m.file_bytes).unwrap_or(0),
                 };
                 vec![
                     RpcResponse::Metrics(metrics),
@@ -993,7 +1198,7 @@ impl LiveWorker {
                         .unwrap_or_default();
                     if out.is_empty() && !self.shared_urd_tcp.is_empty() {
                         if let Some(RpcResponse::Accounts(accts)) =
-                            call_tcp_rpc(&self.shared_urd_tcp, &self.actor, RpcRequest::ListAccounts)
+                            self.shared_urd_call(RpcRequest::ListAccounts).await
                         {
                             out = accts;
                         }
@@ -1061,6 +1266,35 @@ impl LiveWorker {
                 if all.is_empty() {
                     if let Some(ds) = self.ensure_qbw_fallback() {
                         all = ds.customers.clone();
+                    }
+                }
+                // Merge URD-created/edited customers from shared URD server or local URD store
+                let urd_custs = if let Some(RpcResponse::Customers(p)) = self
+                    .shared_urd_call(RpcRequest::ListCustomers(fossbooks_core::PageRequest {
+                        offset: 0,
+                        limit: 5000,
+                    }))
+                    .await
+                {
+                    p.items
+                } else if let Some(s) = self.urd_store.as_ref() {
+                    s.list_customers(fossbooks_core::PageRequest { offset: 0, limit: 5000 })
+                        .map(|p| p.items)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if !urd_custs.is_empty() {
+                    let mut idx_by_name: BTreeMap<String, usize> = BTreeMap::new();
+                    for (i, c) in all.iter().enumerate() {
+                        idx_by_name.insert(c.name.to_ascii_lowercase(), i);
+                    }
+                    for uc in urd_custs {
+                        let k = uc.name.to_ascii_lowercase();
+                        if !idx_by_name.contains_key(&k) {
+                            idx_by_name.insert(k, all.len());
+                            all.push(uc);
+                        }
                     }
                 }
                 let mut cache_id = BTreeMap::new();
@@ -1136,40 +1370,80 @@ impl LiveWorker {
                 }
             }
             RpcRequest::ListInvoices(page) => {
-                match self.api_get_json("/api/orders?limit=250").await {
+                let mut all = match self.api_get_json("/api/orders?limit=250").await {
                     Ok(v) => {
                         self.order_total = v
                             .get("total")
                             .and_then(|x| x.as_u64())
                             .unwrap_or(self.order_total);
-                        let mut all = Vec::new();
+                        let mut list = Vec::new();
                         if let Some(arr) = v.get("orders").and_then(|x| x.as_array()) {
                             for o in arr {
-                                all.push(invoice_from_order_json(o));
+                                list.push(invoice_from_order_json(o));
                             }
                         }
-                        if all.is_empty() {
+                        if list.is_empty() {
                             if let Some(ds) = self.ensure_qbw_fallback() {
-                                all = ds.invoices.clone();
+                                list = ds.invoices.clone();
                             }
                         }
-                        self.orders_cache = all.clone();
-                        vec![RpcResponse::Invoices(PageResponse::paginate(all, page))]
+                        list
                     }
                     Err(e) => {
                         if let Some(ds) = self.ensure_qbw_fallback() {
-                            let all = ds.invoices.clone();
-                            self.order_total = all.len() as u64;
-                            self.orders_cache = all.clone();
-                            vec![RpcResponse::Invoices(PageResponse::paginate(all, page))]
+                            let list = ds.invoices.clone();
+                            self.order_total = list.len() as u64;
+                            list
+                        } else if let Some(RpcResponse::Invoices(p)) = self
+                            .shared_urd_call(RpcRequest::ListInvoices(page.clone()))
+                            .await
+                        {
+                            self.order_total = p.total as u64;
+                            p.items
                         } else {
-                            vec![RpcResponse::Error {
+                            return vec![RpcResponse::Error {
                                 code: 502,
                                 message: e,
-                            }]
+                            }];
                         }
                     }
+                };
+                // Merge URD-posted invoices so newly posted invoices appear immediately
+                let urd_invs = if let Some(RpcResponse::Invoices(p)) = self
+                    .shared_urd_call(RpcRequest::ListInvoices(fossbooks_core::PageRequest {
+                        offset: 0,
+                        limit: 500,
+                    }))
+                    .await
+                {
+                    p.items
+                } else if let Some(s) = self.urd_store.as_ref() {
+                    s.list_invoices(fossbooks_core::PageRequest { offset: 0, limit: 500 })
+                        .map(|p| p.items)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if !urd_invs.is_empty() {
+                    let mut existing_refs: BTreeSet<String> = all
+                        .iter()
+                        .map(|i| i.header.ref_number.to_ascii_lowercase())
+                        .collect();
+                    let mut prepend = Vec::new();
+                    for ui in urd_invs {
+                        let k = ui.header.ref_number.to_ascii_lowercase();
+                        if existing_refs.insert(k) {
+                            prepend.push(ui);
+                        }
+                    }
+                    if !prepend.is_empty() {
+                        prepend.extend(all);
+                        all = prepend;
+                        self.order_total = self.order_total.max(all.len() as u64);
+                    }
                 }
+                self.orders_cache = all.clone();
+                vec![RpcResponse::Invoices(PageResponse::paginate(all, page))]
             }
             RpcRequest::GetCustomerTxns { customer_id } => {
                 if self.orders_cache.is_empty() {
@@ -1218,12 +1492,11 @@ impl LiveWorker {
             }
             RpcRequest::FetchInvoiceDetail { .. } => Vec::new(),
             RpcRequest::ListSalesOrders(page) => {
-                if !self.shared_urd_tcp.is_empty() {
-                    if let Some(RpcResponse::SalesOrders(r)) =
-                        call_tcp_rpc(&self.shared_urd_tcp, &self.actor, RpcRequest::ListSalesOrders(page.clone()))
-                    {
-                        return vec![RpcResponse::SalesOrders(r)];
-                    }
+                if let Some(RpcResponse::SalesOrders(r)) = self
+                    .shared_urd_call(RpcRequest::ListSalesOrders(page.clone()))
+                    .await
+                {
+                    return vec![RpcResponse::SalesOrders(r)];
                 }
                 let exists = urd_primary_dir()
                     .map(|p| p.join("company.fbw").exists())
@@ -1241,12 +1514,11 @@ impl LiveWorker {
                 ))]
             }
             RpcRequest::ListPurchaseOrders(page) => {
-                if !self.shared_urd_tcp.is_empty() {
-                    if let Some(RpcResponse::PurchaseOrders(r)) =
-                        call_tcp_rpc(&self.shared_urd_tcp, &self.actor, RpcRequest::ListPurchaseOrders(page.clone()))
-                    {
-                        return vec![RpcResponse::PurchaseOrders(r)];
-                    }
+                if let Some(RpcResponse::PurchaseOrders(r)) = self
+                    .shared_urd_call(RpcRequest::ListPurchaseOrders(page.clone()))
+                    .await
+                {
+                    return vec![RpcResponse::PurchaseOrders(r)];
                 }
                 let exists = urd_primary_dir()
                     .map(|p| p.join("company.fbw").exists())
@@ -1264,12 +1536,11 @@ impl LiveWorker {
                 ))]
             }
             RpcRequest::ListBills(page) => {
-                if !self.shared_urd_tcp.is_empty() {
-                    if let Some(RpcResponse::Bills(r)) =
-                        call_tcp_rpc(&self.shared_urd_tcp, &self.actor, RpcRequest::ListBills(page.clone()))
-                    {
-                        return vec![RpcResponse::Bills(r)];
-                    }
+                if let Some(RpcResponse::Bills(r)) = self
+                    .shared_urd_call(RpcRequest::ListBills(page.clone()))
+                    .await
+                {
+                    return vec![RpcResponse::Bills(r)];
                 }
                 let exists = urd_primary_dir()
                     .map(|p| p.join("company.fbw").exists())
@@ -1285,13 +1556,23 @@ impl LiveWorker {
             }
             RpcRequest::GetAccountRegister { account_id } => {
                 let mut entries: Vec<RegisterEntry> = Vec::new();
-                let exists = urd_primary_dir()
-                    .map(|p| p.join("company.fbw").exists())
-                    .unwrap_or(false);
-                if exists {
-                    if let Ok(s) = self.ensure_urd_store() {
-                        if let Ok(e) = s.get_account_register(&account_id) {
-                            entries = e;
+                if let Some(RpcResponse::AccountRegister { entries: e, .. }) = self
+                    .shared_urd_call(RpcRequest::GetAccountRegister {
+                        account_id: account_id.clone(),
+                    })
+                    .await
+                {
+                    entries = e;
+                }
+                if entries.is_empty() {
+                    let exists = urd_primary_dir()
+                        .map(|p| p.join("company.fbw").exists())
+                        .unwrap_or(false);
+                    if exists {
+                        if let Ok(s) = self.ensure_urd_store() {
+                            if let Ok(e) = s.get_account_register(&account_id) {
+                                entries = e;
+                            }
                         }
                     }
                 }
@@ -1383,8 +1664,8 @@ impl LiveWorker {
                     ],
                     sites: vec![InventorySite {
                         list_id: "site-main".into(),
-                        name: "Main Warehouse Cooler 1".into(),
-                        description: "Main Cold Storage Warehouse".into(),
+                        name: "Main Warehouse".into(),
+                        description: "Primary Inventory Location".into(),
                         is_active: true,
                     }],
                     employees,
@@ -1438,6 +1719,12 @@ impl LiveWorker {
                 vec![self.build_directory_users_response().await]
             }
             RpcRequest::ListChatMessages => {
+                if let Some(RpcResponse::ChatMessages(msgs)) =
+                    self.shared_urd_call(RpcRequest::ListChatMessages).await
+                {
+                    self.chat_messages = msgs.clone();
+                    return vec![RpcResponse::ChatMessages(msgs)];
+                }
                 vec![RpcResponse::ChatMessages(self.chat_messages.clone())]
             }
             RpcRequest::SendChatMessage {
@@ -1446,6 +1733,18 @@ impl LiveWorker {
                 body,
                 attachment,
             } => {
+                if let Some(RpcResponse::ChatMessages(msgs)) = self
+                    .shared_urd_call(RpcRequest::SendChatMessage {
+                        channel: channel.clone(),
+                        to_user: to_user.clone(),
+                        body: body.clone(),
+                        attachment: attachment.clone(),
+                    })
+                    .await
+                {
+                    self.chat_messages = msgs.clone();
+                    return vec![RpcResponse::ChatMessages(msgs)];
+                }
                 let id = format!("msg-{}-{}", Utc::now().timestamp_millis(), self.chat_messages.len() + 1);
                 self.chat_messages.push(ChatMessage {
                     id,
@@ -1460,6 +1759,15 @@ impl LiveWorker {
                 vec![RpcResponse::ChatMessages(self.chat_messages.clone())]
             }
             RpcRequest::ClaimHandoff { message_id } => {
+                if let Some(RpcResponse::ChatMessages(msgs)) = self
+                    .shared_urd_call(RpcRequest::ClaimHandoff {
+                        message_id: message_id.clone(),
+                    })
+                    .await
+                {
+                    self.chat_messages = msgs.clone();
+                    return vec![RpcResponse::ChatMessages(msgs)];
+                }
                 if let Some(m) = self.chat_messages.iter_mut().find(|m| m.id == message_id) {
                     if let Some(att) = &mut m.attachment {
                         att.status = HandoffStatus::Claimed;
@@ -1470,6 +1778,15 @@ impl LiveWorker {
                 vec![RpcResponse::ChatMessages(self.chat_messages.clone())]
             }
             RpcRequest::CompleteHandoff { message_id } => {
+                if let Some(RpcResponse::ChatMessages(msgs)) = self
+                    .shared_urd_call(RpcRequest::CompleteHandoff {
+                        message_id: message_id.clone(),
+                    })
+                    .await
+                {
+                    self.chat_messages = msgs.clone();
+                    return vec![RpcResponse::ChatMessages(msgs)];
+                }
                 if let Some(m) = self.chat_messages.iter_mut().find(|m| m.id == message_id) {
                     if let Some(att) = &mut m.attachment {
                         att.status = HandoffStatus::Completed;
@@ -1623,37 +1940,77 @@ impl LiveWorker {
                 }
             }
             RpcRequest::ListAuditEntries(page) => {
-                let entry = AuditEntryDto {
-                    seq: self.batches_ingested.max(1),
-                    timestamp: Utc::now(),
-                    actor: "piparr-urdarbrunnr".into(),
-                    action: format!(
-                        "LIVE_MIRROR_SYNC ({} batches, {} rows)",
-                        self.batches_ingested, self.total_ingested_rows
-                    ),
-                    entity_ref: if self.company_file.is_empty() {
-                        self.base_url.clone()
-                    } else {
-                        self.company_file.clone()
-                    },
-                    payload_sha512: "urdarbrunnr-live-vpn".into(),
-                    prev_hash: "00000000".into(),
-                    entry_hash: "live-vpn-verified".into(),
-                    hmac_hex: "active".into(),
-                };
+                if let Some(resp) = self
+                    .shared_urd_call(RpcRequest::ListAuditEntries(page.clone()))
+                    .await
+                {
+                    return vec![resp];
+                }
+                if urd_primary_dir()
+                    .map(|p| p.join("company.fbw").exists())
+                    .unwrap_or(false)
+                {
+                    if let Ok(s) = self.ensure_urd_store() {
+                        if let Ok(ap) = s.list_audit_entries(page.clone()) {
+                            let items = ap
+                                .items
+                                .into_iter()
+                                .map(|a| AuditEntryDto {
+                                    seq: a.seq,
+                                    timestamp: a.timestamp,
+                                    actor: a.actor,
+                                    action: a.action,
+                                    entity_ref: a.entity_ref,
+                                    payload_sha512: a.payload_sha512,
+                                    prev_hash: a.prev_hash,
+                                    entry_hash: a.entry_hash,
+                                    hmac_hex: a.hmac_hex,
+                                })
+                                .collect();
+                            return vec![RpcResponse::AuditEntries(PageResponse {
+                                items,
+                                total: ap.total,
+                                offset: ap.offset,
+                                limit: ap.limit,
+                            })];
+                        }
+                    }
+                }
                 vec![RpcResponse::AuditEntries(PageResponse::paginate(
-                    vec![entry],
+                    Vec::new(),
                     page,
                 ))]
             }
-            RpcRequest::VerifyAuditChain => vec![RpcResponse::ChainReport(ChainReportDto {
-                ok: true,
-                entries_checked: self.batches_ingested.max(1),
-                tail_seq: self.batches_ingested,
-                tail_hash: "urdarbrunnr-live-vpn".into(),
-                broken_at_seq: None,
-                reason: None,
-            })],
+            RpcRequest::VerifyAuditChain => {
+                if let Some(resp) = self.shared_urd_call(RpcRequest::VerifyAuditChain).await {
+                    return vec![resp];
+                }
+                if urd_primary_dir()
+                    .map(|p| p.join("company.fbw").exists())
+                    .unwrap_or(false)
+                {
+                    if let Ok(s) = self.ensure_urd_store() {
+                        if let Ok(r) = s.verify_audit_chain() {
+                            return vec![RpcResponse::ChainReport(ChainReportDto {
+                                ok: r.ok,
+                                entries_checked: r.entries_checked,
+                                tail_seq: r.tail_seq,
+                                tail_hash: r.tail_hash,
+                                broken_at_seq: r.broken_at_seq,
+                                reason: r.reason,
+                            })];
+                        }
+                    }
+                }
+                vec![RpcResponse::ChainReport(ChainReportDto {
+                    ok: true,
+                    entries_checked: 0,
+                    tail_seq: 0,
+                    tail_hash: "none".into(),
+                    broken_at_seq: None,
+                    reason: Some("No Urðarbrunnr audit store connected yet (read-only mirror)".into()),
+                })]
+            }
             RpcRequest::AcquireLock { record_key } => {
                 vec![RpcResponse::LockAcquired(RecordLockInfo {
                     record_key,
@@ -1664,6 +2021,14 @@ impl LiveWorker {
             }
             RpcRequest::ReleaseLock { .. } => vec![RpcResponse::Ack],
             RpcRequest::SetWriteGuard { read_only } => {
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp @ RpcResponse::Error { .. }) = self
+                        .shared_urd_call(RpcRequest::SetWriteGuard { read_only })
+                        .await
+                    {
+                        return vec![resp];
+                    }
+                }
                 self.read_only = read_only;
                 self.write_mode = if read_only {
                     WriteMode::ReadOnlyVetting
@@ -1677,6 +2042,14 @@ impl LiveWorker {
                 ]
             }
             RpcRequest::SetWriteMode(mode) => {
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp @ RpcResponse::Error { .. }) = self
+                        .shared_urd_call(RpcRequest::SetWriteMode(mode))
+                        .await
+                    {
+                        return vec![resp];
+                    }
+                }
                 self.write_mode = mode;
                 self.read_only = mode == WriteMode::ReadOnlyVetting;
                 vec![
@@ -1753,6 +2126,17 @@ impl LiveWorker {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("PostInvoice")];
                 }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self.shared_urd_call(RpcRequest::PostInvoice(inv.clone())).await {
+                        if let RpcResponse::InvoicePosted(ref saved) = resp {
+                            let summary = format!("{} | {} | {} lines", saved.header.entity_name, saved.total, saved.lines.len());
+                            let payload = serde_json::json!({ "order_ref": saved.header.ref_number }).to_string();
+                            self.queue_outbox_if_enabled("Invoice", &saved.header.ref_number, summary, payload);
+                            return vec![resp, RpcResponse::WritebackOutbox(self.outbox.clone())];
+                        }
+                        return vec![resp];
+                    }
+                }
                 let actor = self.actor.clone();
                 let res = self
                     .ensure_urd_store()
@@ -1773,6 +2157,17 @@ impl LiveWorker {
             RpcRequest::SaveSalesOrder(so) => {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("SaveSalesOrder")];
+                }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self.shared_urd_call(RpcRequest::SaveSalesOrder(so.clone())).await {
+                        if let RpcResponse::SalesOrderSaved(ref saved) = resp {
+                            let summary = format!("{} | {}", saved.header.entity_name, saved.total);
+                            let payload = serde_json::json!({ "order_ref": saved.header.ref_number }).to_string();
+                            self.queue_outbox_if_enabled("SalesOrder", &saved.header.ref_number, summary, payload);
+                            return vec![resp, RpcResponse::WritebackOutbox(self.outbox.clone())];
+                        }
+                        return vec![resp];
+                    }
                 }
                 let actor = self.actor.clone();
                 let res = self
@@ -1795,6 +2190,16 @@ impl LiveWorker {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("SaveCustomer")];
                 }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self.shared_urd_call(RpcRequest::SaveCustomer(c.clone())).await {
+                        if let RpcResponse::CustomerSaved(ref saved) = resp {
+                            let summary = format!("Customer '{}'", saved.name);
+                            self.queue_outbox_if_enabled("Customer", &saved.name, summary, serde_json::to_string(saved).unwrap_or_default());
+                            return vec![resp, RpcResponse::WritebackOutbox(self.outbox.clone())];
+                        }
+                        return vec![resp];
+                    }
+                }
                 let actor = self.actor.clone();
                 match self
                     .ensure_urd_store()
@@ -1814,6 +2219,16 @@ impl LiveWorker {
             RpcRequest::SaveItem(it) => {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("SaveItem")];
+                }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self.shared_urd_call(RpcRequest::SaveItem(it.clone())).await {
+                        if let RpcResponse::ItemSaved(ref saved) = resp {
+                            let summary = format!("Item '{}'", saved.name);
+                            self.queue_outbox_if_enabled("Item", &saved.name, summary, serde_json::to_string(saved).unwrap_or_default());
+                            return vec![resp, RpcResponse::WritebackOutbox(self.outbox.clone())];
+                        }
+                        return vec![resp];
+                    }
                 }
                 let actor = self.actor.clone();
                 match self
@@ -1835,6 +2250,16 @@ impl LiveWorker {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("SavePurchaseOrder")];
                 }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self.shared_urd_call(RpcRequest::SavePurchaseOrder(po.clone())).await {
+                        if let RpcResponse::PurchaseOrderSaved(ref saved) = resp {
+                            let summary = format!("PO #{} ({})", saved.header.ref_number, saved.total);
+                            self.queue_outbox_if_enabled("PurchaseOrder", &saved.header.ref_number, summary, serde_json::to_string(saved).unwrap_or_default());
+                            return vec![resp, RpcResponse::WritebackOutbox(self.outbox.clone())];
+                        }
+                        return vec![resp];
+                    }
+                }
                 let actor = self.actor.clone();
                 match self
                     .ensure_urd_store()
@@ -1855,12 +2280,24 @@ impl LiveWorker {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("PostReceivePayment")];
                 }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self.shared_urd_call(RpcRequest::PostReceivePayment(rp.clone())).await {
+                        if let RpcResponse::PaymentPosted(ref saved) = resp {
+                            self.queue_outbox_if_enabled("ReceivePayment", &saved.header.ref_number, format!("Payment {} ({})", saved.header.entity_name, saved.total_amount), serde_json::to_string(saved).unwrap_or_default());
+                            return vec![resp, RpcResponse::WritebackOutbox(self.outbox.clone())];
+                        }
+                        return vec![resp];
+                    }
+                }
                 let actor = self.actor.clone();
                 match self
                     .ensure_urd_store()
                     .and_then(|s| s.post_receive_payment(rp, &actor).map_err(|e| e.to_string()))
                 {
-                    Ok(saved) => vec![RpcResponse::PaymentPosted(saved)],
+                    Ok(saved) => {
+                        self.queue_outbox_if_enabled("ReceivePayment", &saved.header.ref_number, format!("Payment {} ({})", saved.header.entity_name, saved.total_amount), serde_json::to_string(&saved).unwrap_or_default());
+                        vec![RpcResponse::PaymentPosted(saved), RpcResponse::WritebackOutbox(self.outbox.clone())]
+                    }
                     Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
                 }
             }
@@ -1868,18 +2305,39 @@ impl LiveWorker {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("PostBill")];
                 }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self.shared_urd_call(RpcRequest::PostBill(b.clone())).await {
+                        if let RpcResponse::BillPosted(ref saved) = resp {
+                            self.queue_outbox_if_enabled("Bill", &saved.header.ref_number, format!("Bill #{} {} ({})", saved.header.ref_number, saved.header.entity_name, saved.total), serde_json::to_string(saved).unwrap_or_default());
+                            return vec![resp, RpcResponse::WritebackOutbox(self.outbox.clone())];
+                        }
+                        return vec![resp];
+                    }
+                }
                 let actor = self.actor.clone();
                 match self
                     .ensure_urd_store()
                     .and_then(|s| s.post_bill(b, &actor).map_err(|e| e.to_string()))
                 {
-                    Ok(saved) => vec![RpcResponse::BillPosted(saved)],
+                    Ok(saved) => {
+                        self.queue_outbox_if_enabled("Bill", &saved.header.ref_number, format!("Bill #{} {} ({})", saved.header.ref_number, saved.header.entity_name, saved.total), serde_json::to_string(&saved).unwrap_or_default());
+                        vec![RpcResponse::BillPosted(saved), RpcResponse::WritebackOutbox(self.outbox.clone())]
+                    }
                     Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
                 }
             }
             RpcRequest::SaveVendor(v) => {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("SaveVendor")];
+                }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self.shared_urd_call(RpcRequest::SaveVendor(v.clone())).await {
+                        if let RpcResponse::VendorSaved(ref saved) = resp {
+                            self.queue_outbox_if_enabled("Vendor", &saved.name, format!("Vendor '{}'", saved.name), serde_json::to_string(saved).unwrap_or_default());
+                            return vec![resp, RpcResponse::WritebackOutbox(self.outbox.clone())];
+                        }
+                        return vec![resp];
+                    }
                 }
                 let actor = self.actor.clone();
                 match self
@@ -1897,6 +2355,15 @@ impl LiveWorker {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("SaveAccount")];
                 }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self.shared_urd_call(RpcRequest::SaveAccount(a.clone())).await {
+                        if let RpcResponse::AccountSaved(ref saved) = resp {
+                            self.queue_outbox_if_enabled("Account", &saved.name, format!("Account '{}'", saved.name), serde_json::to_string(saved).unwrap_or_default());
+                            return vec![resp, RpcResponse::WritebackOutbox(self.outbox.clone())];
+                        }
+                        return vec![resp];
+                    }
+                }
                 let actor = self.actor.clone();
                 match self
                     .ensure_urd_store()
@@ -1912,6 +2379,15 @@ impl LiveWorker {
             RpcRequest::PayBills(bp) => {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("PayBills")];
+                }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self.shared_urd_call(RpcRequest::PayBills(bp.clone())).await {
+                        if let RpcResponse::BillPaymentPosted(ref saved) = resp {
+                            self.queue_outbox_if_enabled("BillPayment", &saved.header.ref_number, format!("Pay Bills {} ({})", saved.header.ref_number, saved.total_amount), serde_json::to_string(saved).unwrap_or_default());
+                            return vec![resp, RpcResponse::WritebackOutbox(self.outbox.clone())];
+                        }
+                        return vec![resp];
+                    }
                 }
                 let actor = self.actor.clone();
                 match self
@@ -1929,6 +2405,15 @@ impl LiveWorker {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("PostCheck")];
                 }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self.shared_urd_call(RpcRequest::PostCheck(chk.clone())).await {
+                        if let RpcResponse::CheckPosted(ref saved) = resp {
+                            self.queue_outbox_if_enabled("Check", &saved.header.ref_number, format!("Check #{} {} ({})", saved.header.ref_number, saved.payee_name, saved.total), serde_json::to_string(saved).unwrap_or_default());
+                            return vec![resp, RpcResponse::WritebackOutbox(self.outbox.clone())];
+                        }
+                        return vec![resp];
+                    }
+                }
                 let actor = self.actor.clone();
                 match self
                     .ensure_urd_store()
@@ -1944,6 +2429,15 @@ impl LiveWorker {
             RpcRequest::PostDeposit(dep) => {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("PostDeposit")];
+                }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self.shared_urd_call(RpcRequest::PostDeposit(dep.clone())).await {
+                        if let RpcResponse::DepositPosted(ref saved) = resp {
+                            self.queue_outbox_if_enabled("Deposit", &saved.header.ref_number, format!("Deposit #{} ({})", saved.header.ref_number, saved.total), serde_json::to_string(saved).unwrap_or_default());
+                            return vec![resp, RpcResponse::WritebackOutbox(self.outbox.clone())];
+                        }
+                        return vec![resp];
+                    }
                 }
                 let actor = self.actor.clone();
                 match self
@@ -1961,6 +2455,15 @@ impl LiveWorker {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("AdjustInventory")];
                 }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self.shared_urd_call(RpcRequest::AdjustInventory(adj.clone())).await {
+                        if let RpcResponse::InventoryAdjusted { adj: ref saved, .. } = resp {
+                            self.queue_outbox_if_enabled("InventoryAdjustment", &saved.item_name, format!("Adj {} ({:+0.2})", saved.item_name, saved.qty_diff_millis as f64 / 1000.0), serde_json::to_string(saved).unwrap_or_default());
+                            return vec![resp, RpcResponse::WritebackOutbox(self.outbox.clone())];
+                        }
+                        return vec![resp];
+                    }
+                }
                 let actor = self.actor.clone();
                 match self
                     .ensure_urd_store()
@@ -1976,6 +2479,15 @@ impl LiveWorker {
             RpcRequest::BuildAssembly(b) => {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("BuildAssembly")];
+                }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self.shared_urd_call(RpcRequest::BuildAssembly(b.clone())).await {
+                        if let RpcResponse::AssemblyBuilt { ref assembly, ref build } = resp {
+                            self.queue_outbox_if_enabled("BuildAssembly", &assembly.name, format!("Build {} ({:.2})", assembly.name, build.qty_to_build_millis as f64 / 1000.0), serde_json::to_string(build).unwrap_or_default());
+                            return vec![resp, RpcResponse::WritebackOutbox(self.outbox.clone())];
+                        }
+                        return vec![resp];
+                    }
                 }
                 let actor = self.actor.clone();
                 match self
@@ -1993,18 +2505,33 @@ impl LiveWorker {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("PostJournalEntry")];
                 }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self.shared_urd_call(RpcRequest::PostJournalEntry(je.clone())).await {
+                        if let RpcResponse::JournalPosted(ref saved) = resp {
+                            self.queue_outbox_if_enabled("JournalEntry", &saved.header.ref_number, format!("JE #{} ({} lines)", saved.header.ref_number, saved.lines.len()), serde_json::to_string(saved).unwrap_or_default());
+                            return vec![resp, RpcResponse::WritebackOutbox(self.outbox.clone())];
+                        }
+                        return vec![resp];
+                    }
+                }
                 let actor = self.actor.clone();
                 match self
                     .ensure_urd_store()
                     .and_then(|s| s.post_journal_entry(je, &actor).map_err(|e| e.to_string()))
                 {
-                    Ok(saved) => vec![RpcResponse::JournalPosted(saved)],
+                    Ok(saved) => {
+                        self.queue_outbox_if_enabled("JournalEntry", &saved.header.ref_number, format!("JE #{} ({} lines)", saved.header.ref_number, saved.lines.len()), serde_json::to_string(&saved).unwrap_or_default());
+                        vec![RpcResponse::JournalPosted(saved), RpcResponse::WritebackOutbox(self.outbox.clone())]
+                    }
                     Err(e) => vec![RpcResponse::Error { code: 500, message: e }],
                 }
             }
             RpcRequest::TriggerBackup => {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("TriggerBackup")];
+                }
+                if let Some(resp) = self.shared_urd_call(RpcRequest::TriggerBackup).await {
+                    return vec![resp];
                 }
                 let Some(root) = urd_primary_dir() else {
                     return vec![RpcResponse::Error { code: 500, message: "LOCALAPPDATA unset".into() }];
@@ -2027,9 +2554,14 @@ impl LiveWorker {
                 }
             }
             RpcRequest::VerifyData => {
-                let mut urd_rep = self
-                    .ensure_urd_store()
-                    .and_then(|s| s.verify_data_full().map_err(|e| e.to_string()));
+                let mut urd_rep = if let Some(RpcResponse::VerifyDataReport(rep)) =
+                    self.shared_urd_call(RpcRequest::VerifyData).await
+                {
+                    Ok(rep)
+                } else {
+                    self.ensure_urd_store()
+                        .and_then(|s| s.verify_data_full().map_err(|e| e.to_string()))
+                };
                 if !self.qbw_file_path.trim().is_empty()
                     && std::path::Path::new(self.qbw_file_path.trim()).exists()
                 {
@@ -2058,6 +2590,9 @@ impl LiveWorker {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("RebuildData")];
                 }
+                if let Some(resp) = self.shared_urd_call(RpcRequest::RebuildData).await {
+                    return vec![resp];
+                }
                 let Some(root) = urd_primary_dir() else {
                     return vec![RpcResponse::Error { code: 500, message: "LOCALAPPDATA unset".into() }];
                 };
@@ -2078,6 +2613,17 @@ impl LiveWorker {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("RestoreBackup")];
                 }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self
+                        .shared_urd_call(RpcRequest::RestoreBackup {
+                            backup_path: backup_path.clone(),
+                            target_path: target_path.clone(),
+                        })
+                        .await
+                    {
+                        return vec![resp];
+                    }
+                }
                 let actor = self.actor.clone();
                 match self.ensure_urd_store().and_then(|s| {
                     s.restore_backup_with_current_keys(
@@ -2092,13 +2638,11 @@ impl LiveWorker {
                 }
             }
             RpcRequest::ListCompanyUsers => {
-                if !self.shared_urd_tcp.is_empty() {
-                    if let Some(RpcResponse::CompanyUsers(users)) =
-                        call_tcp_rpc(&self.shared_urd_tcp, &self.actor, RpcRequest::ListCompanyUsers)
-                    {
-                        if !users.is_empty() {
-                            return vec![RpcResponse::CompanyUsers(users)];
-                        }
+                if let Some(RpcResponse::CompanyUsers(users)) =
+                    self.shared_urd_call(RpcRequest::ListCompanyUsers).await
+                {
+                    if !users.is_empty() {
+                        return vec![RpcResponse::CompanyUsers(users)];
                     }
                 }
                 let qbw_mapped: Vec<fossbooks_core::CompanyUserAccount> = self
@@ -2156,6 +2700,19 @@ impl LiveWorker {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("SaveCompanyUser")];
                 }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self
+                        .shared_urd_call(RpcRequest::SaveCompanyUser {
+                            username: username.clone(),
+                            role: role.clone(),
+                            password: password.clone(),
+                            is_active,
+                        })
+                        .await
+                    {
+                        return vec![resp];
+                    }
+                }
                 let actor = self.actor.clone();
                 match self.ensure_urd_store().and_then(|s| {
                     s.upsert_company_user(&username, &role, password.as_deref(), is_active, &actor)
@@ -2170,6 +2727,16 @@ impl LiveWorker {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("DeleteCompanyUser")];
                 }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self
+                        .shared_urd_call(RpcRequest::DeleteCompanyUser {
+                            username: username.clone(),
+                        })
+                        .await
+                    {
+                        return vec![resp];
+                    }
+                }
                 let actor = self.actor.clone();
                 match self.ensure_urd_store().and_then(|s| {
                     s.delete_company_user(&username, &actor)
@@ -2183,6 +2750,16 @@ impl LiveWorker {
             RpcRequest::CondenseData { cutoff_date } => {
                 if self.write_mode == WriteMode::ReadOnlyVetting {
                     return vec![self.blocked_write_error("CondenseData")];
+                }
+                if !self.shared_urd_tcp.is_empty() {
+                    if let Some(resp) = self
+                        .shared_urd_call(RpcRequest::CondenseData {
+                            cutoff_date: cutoff_date.clone(),
+                        })
+                        .await
+                    {
+                        return vec![resp];
+                    }
                 }
                 let Ok(dt) = chrono::NaiveDate::parse_from_str(cutoff_date.trim(), "%Y-%m-%d") else {
                     return vec![RpcResponse::Error {
@@ -2429,7 +3006,8 @@ fn parse_host_port(base_url: &str) -> Result<String, String> {
 pub fn call_tcp_rpc(addr: &str, actor: &str, payload: RpcRequest) -> Option<RpcResponse> {
     use std::io::{Read, Write};
     use std::net::ToSocketAddrs;
-    let sock_addr = addr.trim().to_socket_addrs().ok()?.next()?;
+    let clean = addr.trim().strip_prefix("tcp://").unwrap_or(addr.trim());
+    let sock_addr = clean.to_socket_addrs().ok()?.next()?;
     let mut stream = std::net::TcpStream::connect_timeout(&sock_addr, Duration::from_secs(3)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -2844,8 +3422,8 @@ fn invoice_from_order_json(v: &Value) -> Invoice {
             po_number: order_ref,
             terms_name: val_str(v, "terms"),
             sales_rep: String::new(),
-            ship_via: "Company Fleet".into(),
-            fob: "Pittsburgh".into(),
+            ship_via: String::new(),
+            fob: String::new(),
             memo: val_str(v, "status"),
             created_at: now,
             updated_at: now,
@@ -2971,7 +3549,7 @@ fn invoice_from_mirror_record(fallback_ref: &str, rec: &Value) -> Invoice {
             amount,
             taxable: false,
             lot_number: String::new(),
-            site_name: "Main Warehouse Cooler 1".into(),
+            site_name: String::new(),
             invoiced_qty_millis: qty_millis,
             class_name: "Wholesale".into(),
         });
@@ -3004,8 +3582,8 @@ fn invoice_from_mirror_record(fallback_ref: &str, rec: &Value) -> Invoice {
             po_number: val_str(rec, "PONumber"),
             terms_name,
             sales_rep,
-            ship_via: "Company Fleet".into(),
-            fob: "Pittsburgh".into(),
+            ship_via: String::new(),
+            fob: String::new(),
             memo: val_str(rec, "Memo"),
             created_at: now,
             updated_at: now,
@@ -3073,7 +3651,7 @@ fn invoice_from_order_detail(fallback_ref: &str, det: &Value) -> Invoice {
                         amount: amt,
                         taxable: false,
                         lot_number: String::new(),
-                        site_name: "Main Warehouse Cooler 1".into(),
+                        site_name: String::new(),
                         invoiced_qty_millis: qm,
                         class_name: "Wholesale".into(),
                     });
@@ -3098,8 +3676,8 @@ fn invoice_from_order_detail(fallback_ref: &str, det: &Value) -> Invoice {
             po_number: ord.map(|o| val_str(o, "order_ref")).unwrap_or_default(),
             terms_name: terms,
             sales_rep: rep,
-            ship_via: "Company Fleet".into(),
-            fob: "Pittsburgh".into(),
+            ship_via: String::new(),
+            fob: String::new(),
             memo: ord.map(|o| val_str(o, "status")).unwrap_or_default(),
             created_at: now,
             updated_at: now,

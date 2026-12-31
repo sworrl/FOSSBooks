@@ -20,6 +20,7 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DEFAULT_PINNED_THUMBPRINT: &str = "1DD591FE302792619448B852E6D30BB4CAB30833";
 
 enum UpdaterCmd {
     Check(UpdaterSettings),
@@ -195,17 +196,17 @@ pub fn read_launcher_startup_prefs() -> (bool, bool) {
 fn is_windows_startup_enabled() -> bool {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("reg");
-        cmd.args([
-            "query",
+        for key in [
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-            "/v",
-            "FOSSBooksLauncher",
-        ]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                return true;
+        ] {
+            let mut cmd = Command::new("reg");
+            cmd.args(["query", key, "/v", "FOSSBooksLauncher"]);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    return true;
+                }
             }
         }
         legacy_launcher_startup_shortcut()
@@ -346,9 +347,25 @@ pub fn load_settings() -> UpdaterSettings {
                 if loaded.feed_url.trim().is_empty() {
                     loaded.feed_url = cfg.feed_url.clone();
                 }
+                if loaded
+                    .pinned_thumbprint
+                    .as_deref()
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+                {
+                    loaded.pinned_thumbprint = Some(DEFAULT_PINNED_THUMBPRINT.to_string());
+                }
                 cfg = loaded;
             }
         }
+    }
+    if cfg
+        .pinned_thumbprint
+        .as_deref()
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
+        cfg.pinned_thumbprint = Some(DEFAULT_PINNED_THUMBPRINT.to_string());
     }
     cfg
 }
@@ -477,6 +494,19 @@ pub fn check_feed(cfg: &UpdaterSettings) -> Result<(Option<ReleaseManifestInfo>,
         }
     }
 
+    if !cfg.channel.eq_ignore_ascii_case("nightly")
+        && !manifest.channel.trim().is_empty()
+        && !manifest.channel.eq_ignore_ascii_case(&cfg.channel)
+    {
+        return Ok((
+            None,
+            format!(
+                "Up to date ({} on {} channel; skipped {} release {})",
+                cfg.current_version, cfg.channel, manifest.channel, manifest.version
+            ),
+        ));
+    }
+
     let cmp = compare_versions(&manifest.version, &cfg.current_version);
     if cmp == Ordering::Greater {
         Ok((
@@ -533,10 +563,14 @@ pub fn verify_staged_asset(
     expected_sha256: &str,
     pinned_thumbprint: Option<&str>,
 ) -> Result<(), String> {
+    if expected_sha256.trim().is_empty() {
+        return Err(format!(
+            "Refused unverified asset '{}': release manifest missing SHA-256 digest.",
+            path.display()
+        ));
+    }
     let actual = sha256_file(path)?;
-    if !expected_sha256.trim().is_empty()
-        && !actual.eq_ignore_ascii_case(expected_sha256.trim())
-    {
+    if !actual.eq_ignore_ascii_case(expected_sha256.trim()) {
         return Err(format!(
             "SHA-256 mismatch for {}: expected {}, got {}",
             path.display(),
@@ -547,25 +581,23 @@ pub fn verify_staged_asset(
 
     #[cfg(windows)]
     {
-        let p_esc = path.to_string_lossy().replace('\'', "''");
         let pin_check = pinned_thumbprint
             .map(|t| t.trim().to_ascii_uppercase())
-            .filter(|t| !t.is_empty());
-        let script = format!(
-            "$s = Get-AuthenticodeSignature -FilePath '{p_esc}'; \
-             \"$($s.Status)|$($s.SignerCertificate.Thumbprint)\""
-        );
-        let out = run_hidden_powershell(&script)?;
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| DEFAULT_PINNED_THUMBPRINT.to_string());
+        let p_str = path.to_string_lossy().into_owned();
+        let out = run_hidden_powershell_env(
+            "$s = Get-AuthenticodeSignature -LiteralPath $env:FB_ASSET_PATH; \"$($s.Status)|$($s.SignerCertificate.Thumbprint)\"",
+            &[("FB_ASSET_PATH", &p_str)],
+        )?;
         let (status, thumb) = out.split_once('|').unwrap_or((out.as_str(), ""));
         if status.trim() != "Valid" {
             return Err(format!("Authenticode verification failed: {status}"));
         }
-        if let Some(expected_tp) = pin_check {
-            if !thumb.trim().eq_ignore_ascii_case(&expected_tp) {
-                return Err(format!(
-                    "Signer thumbprint mismatch: expected {expected_tp}, got {thumb}"
-                ));
-            }
+        if !thumb.trim().eq_ignore_ascii_case(&pin_check) {
+            return Err(format!(
+                "Signer thumbprint mismatch: expected {pin_check}, got {thumb}"
+            ));
         }
     }
     Ok(())
@@ -656,15 +688,24 @@ fn perform_install(cfg: &UpdaterSettings, rel: &ReleaseManifestInfo) -> UpdaterE
     if let Err(e) = fs::create_dir_all(&dl_dir) {
         return UpdaterEvent::InstallFailed(e.to_string());
     }
-    let staged = dl_dir.join(&asset.name);
+    let safe_name = Path::new(&asset.name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .ok_or_else(|| "Invalid asset filename in release manifest".to_string());
+    let safe_name = match safe_name {
+        Ok(n) => n,
+        Err(e) => return UpdaterEvent::InstallFailed(e),
+    };
+    let staged = dl_dir.join(safe_name);
 
     if asset.url.starts_with("http://") || asset.url.starts_with("https://") {
-        let u_esc = asset.url.replace('\'', "''");
-        let d_esc = staged.to_string_lossy().replace('\'', "''");
-        if let Err(e) = run_hidden_powershell(&format!(
+        let d_str = staged.to_string_lossy().into_owned();
+        if let Err(e) = run_hidden_powershell_env(
             "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-             Invoke-WebRequest -Uri '{u_esc}' -OutFile '{d_esc}' -UseBasicParsing -MaximumRedirection 10 -TimeoutSec 180"
-        )) {
+             Invoke-WebRequest -Uri $env:FB_URL -OutFile $env:FB_DEST -UseBasicParsing -MaximumRedirection 10 -TimeoutSec 180",
+            &[("FB_URL", &asset.url), ("FB_DEST", &d_str)],
+        ) {
             return UpdaterEvent::InstallFailed(format!("Download failed: {e}"));
         }
     } else if let Err(e) = fs::copy(&asset.url, &staged) {
@@ -743,14 +784,9 @@ pub fn maybe_run_apply_update(args: &[String]) -> Option<i32> {
         }
     }
 
-    // Wait up to 20s for parent process to exit
+    // Wait up to 20s for parent process to exit using native OS wait
     if parent_pid > 0 {
-        for _ in 0..80 {
-            if !is_pid_running(parent_pid) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
+        wait_for_pid_exit(parent_pid, 20_000);
     }
 
     if let Some(inst) = installer {
@@ -759,11 +795,19 @@ pub fn maybe_run_apply_update(args: &[String]) -> Option<i32> {
             let _ = Command::new(&inst).spawn();
         } else if let Some(target_exe) = &relaunch {
             let bak = target_exe.with_extension("exe.bak");
-            let _ = fs::copy(target_exe, &bak);
-            if fs::copy(&inst, target_exe).is_ok() {
-                let _ = Command::new(target_exe).spawn();
+            let _ = fs::remove_file(&bak);
+            let swapped = if fs::rename(target_exe, &bak).is_ok() {
+                if fs::copy(&inst, target_exe).is_ok() {
+                    true
+                } else {
+                    let _ = fs::rename(&bak, target_exe);
+                    false
+                }
             } else {
-                let _ = fs::copy(&bak, target_exe);
+                fs::copy(&inst, target_exe).is_ok()
+            };
+            if swapped {
+                let _ = Command::new(target_exe).spawn();
             }
         }
     }
@@ -774,35 +818,45 @@ pub fn maybe_run_apply_update(args: &[String]) -> Option<i32> {
     Some(0)
 }
 
-fn is_pid_running(pid: u32) -> bool {
+fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
     #[cfg(windows)]
     {
-        run_hidden_powershell(&format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ 'UP' }}"))
-            .map(|s| s.contains("UP"))
-            .unwrap_or(false)
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if !h.is_null() {
+                let _ = WaitForSingleObject(h, timeout_ms);
+                CloseHandle(h);
+            }
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = pid;
-        false
+        let _ = (pid, timeout_ms);
     }
 }
 
 fn fetch_text_via_powershell(url: &str) -> Result<String, String> {
-    let u_esc = url.replace('\'', "''");
-    run_hidden_powershell(&format!(
+    run_hidden_powershell_env(
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
          $wc = New-Object System.Net.WebClient; \
          $wc.Encoding = [System.Text.Encoding]::UTF8; \
          $wc.Headers.Add('User-Agent', 'FOSSBooks-Updater/27'); \
-         $wc.DownloadString('{u_esc}')"
-    ))
+         $wc.DownloadString($env:FB_URL)",
+        &[("FB_URL", url)],
+    )
 }
 
-fn run_hidden_powershell(script: &str) -> Result<String, String> {
+fn run_hidden_powershell_env(script: &str, envs: &[(&str, &str)]) -> Result<String, String> {
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);

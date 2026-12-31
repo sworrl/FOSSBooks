@@ -1,4 +1,4 @@
-use crate::client::{refresh_all, AppSnapshot, BackendBridge};
+use crate::client::{refresh_all, AppSnapshot, BackendBridge, DisconnectedBridge};
 use crate::icons::{paint_icon, QbIcon};
 use crate::print_preview::{render_print_preview_modal, NoopPrintHandle, PrintHandle, PrintPreviewState};
 use crate::theme::{
@@ -116,6 +116,8 @@ pub struct FossBooksApp {
     onboarding: OnboardingState,
     branding: FormBranding,
     branding_from_disk: bool,
+    last_synced_company_name: String,
+    require_company_login: bool,
     signed_in_company_user: Option<String>,
 }
 
@@ -175,8 +177,13 @@ impl FossBooksApp {
     ) -> Self {
         let mut snap = AppSnapshot::default();
         snap.transport = bridge.transport_kind();
-        refresh_all(bridge.as_mut());
-        bridge.snapshot(&mut snap);
+        if start_on_company_select {
+            snap.metrics.company_name = "No Company Open".into();
+            snap.status_message = "Sign in to a company file to begin.".into();
+        } else {
+            refresh_all(bridge.as_mut());
+            bridge.snapshot(&mut snap);
+        }
 
         let theme_mode = initial_theme.unwrap_or_else(load_theme_mode);
         let updater_settings = updater.current_settings();
@@ -184,6 +191,9 @@ impl FossBooksApp {
         let branding = initial_branding.unwrap_or_else(|| {
             FormBranding::default_for_company(&snap.metrics.company_name)
         });
+        let last_synced_company_name = snap.metrics.company_name.clone();
+        let mut company_startup = CompanyStartupState::default();
+        company_startup.hide_dev_shortcuts = branding_from_disk;
         let active_tab = if start_on_company_select {
             OpenTab::CompanySelect
         } else {
@@ -245,12 +255,40 @@ impl FossBooksApp {
             report_center: ReportCenterState::default(),
             team_chat: TeamChatState::default(),
             form_designer: FormDesignerState::default(),
-            company_startup: CompanyStartupState::default(),
+            company_startup,
             onboarding: OnboardingState::default(),
             branding,
             branding_from_disk,
+            last_synced_company_name,
+            require_company_login: start_on_company_select,
             signed_in_company_user: None,
         }
+    }
+
+    fn is_auth_locked(&self) -> bool {
+        self.require_company_login && self.signed_in_company_user.is_none()
+    }
+
+    fn reset_all_views(&mut self) {
+        self.home_state = HomeState::default();
+        self.customer_center = CustomerCenterState::default();
+        self.vendor_center = VendorCenterState::default();
+        self.employee_center = EmployeeCenterState::default();
+        self.invoice_form = InvoiceFormState::default();
+        self.receive_payments = ReceivePaymentsState::default();
+        self.sales_order = SalesOrderState::default();
+        self.purchase_order = PurchaseOrderState::default();
+        self.bills = BillsState::default();
+        self.item_list = ItemListState::default();
+        self.coa = ChartOfAccountsState::default();
+        self.banking = BankingState::default();
+        self.journal_entry = JournalEntryState::default();
+        self.report_center = ReportCenterState::default();
+        self.team_chat = TeamChatState::default();
+        self.onboarding = OnboardingState::default();
+        self.find_modal_open = false;
+        self.email_modal_open = false;
+        self.print_preview.open = false;
     }
 
     pub fn branding(&self) -> &FormBranding {
@@ -258,6 +296,12 @@ impl FossBooksApp {
     }
 
     pub fn open_tab(&mut self, tab: OpenTab) {
+        if self.is_auth_locked()
+            && tab != OpenTab::CompanySelect
+            && !(tab == OpenTab::Onboarding && !self.branding_from_disk)
+        {
+            return;
+        }
         if !self.open_tabs.contains(&tab) {
             self.open_tabs.push(tab.clone());
         }
@@ -328,9 +372,11 @@ impl FossBooksApp {
         }
         let next_i = match self.invoice_form.cursor_idx {
             None => 0,
-            Some(i) => (i + 1).min(self.snap.invoices.len() - 1),
+            Some(i) => (i + 1).min(self.snap.invoices.len().saturating_sub(1)),
         };
-        let inv = self.snap.invoices[next_i].clone();
+        let Some(inv) = self.snap.invoices.get(next_i).cloned() else {
+            return;
+        };
         self.invoice_form.load_existing(&inv, next_i);
         self.snap.invoice_loading_ref = Some(inv.header.ref_number.clone());
         self.bridge.send(RpcRequest::FetchInvoiceDetail {
@@ -346,25 +392,31 @@ impl FossBooksApp {
     }
 
     fn close_tab(&mut self, tab: &OpenTab) {
-        if *tab == OpenTab::Home {
+        if *tab == OpenTab::Home || (self.is_auth_locked() && *tab == OpenTab::CompanySelect) {
             return;
         }
         self.open_tabs.retain(|t| t != tab);
         if &self.active_tab == tab {
-            self.active_tab = self.open_tabs.last().cloned().unwrap_or(OpenTab::Home);
+            let fallback = if self.is_auth_locked() {
+                OpenTab::CompanySelect
+            } else {
+                OpenTab::Home
+            };
+            self.active_tab = self.open_tabs.last().cloned().unwrap_or(fallback);
         }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         let mut alt_save = false;
+        let auth_locked = self.is_auth_locked();
         ctx.input_mut(|i| {
-            if i.consume_key(Modifiers::CTRL, Key::I) {
+            if !auth_locked && i.consume_key(Modifiers::CTRL, Key::I) {
                 self.open_tab(OpenTab::CreateInvoice);
-            } else if i.consume_key(Modifiers::CTRL, Key::J) {
+            } else if !auth_locked && i.consume_key(Modifiers::CTRL, Key::J) {
                 self.open_tab(OpenTab::CustomerCenter);
-            } else if i.consume_key(Modifiers::CTRL, Key::A) {
+            } else if !auth_locked && i.consume_key(Modifiers::CTRL, Key::A) {
                 self.open_tab(OpenTab::ChartOfAccounts);
-            } else if i.consume_key(Modifiers::CTRL, Key::F) {
+            } else if !auth_locked && i.consume_key(Modifiers::CTRL, Key::F) {
                 self.find_modal_open = !self.find_modal_open;
             } else if i.consume_key(Modifiers::NONE, Key::Escape) {
                 if self.print_preview.open {
@@ -373,11 +425,13 @@ impl FossBooksApp {
                     self.find_modal_open = false;
                 } else if self.about_modal_open {
                     self.about_modal_open = false;
-                } else {
+                } else if self.updater_modal_open {
+                    self.updater_modal_open = false;
+                } else if !auth_locked {
                     let cur = self.active_tab.clone();
                     self.close_tab(&cur);
                 }
-            } else if i.consume_key(Modifiers::ALT, Key::S) {
+            } else if !auth_locked && i.consume_key(Modifiers::ALT, Key::S) {
                 alt_save = true;
             }
         });
@@ -542,16 +596,23 @@ impl eframe::App for FossBooksApp {
                     .map(|(k, _)| *k != img.cache_key)
                     .unwrap_or(true);
                 if needs_reload {
-                    let ci = ColorImage::from_rgba_unmultiplied(
-                        [img.width_px as usize, img.height_px as usize],
-                        &img.rgba,
-                    );
-                    let tex = ctx.load_texture(
-                        format!("fb-chrome-logo-{}", img.cache_key),
-                        ci,
-                        TextureOptions::LINEAR,
-                    );
-                    self.custom_logo_tex = Some((img.cache_key, tex));
+                    let expected_len = (img.width_px as usize)
+                        .saturating_mul(img.height_px as usize)
+                        .saturating_mul(4);
+                    if img.width_px > 0 && img.height_px > 0 && img.rgba.len() == expected_len {
+                        let ci = ColorImage::from_rgba_unmultiplied(
+                            [img.width_px as usize, img.height_px as usize],
+                            &img.rgba,
+                        );
+                        let tex = ctx.load_texture(
+                            format!("fb-chrome-logo-{}", img.cache_key),
+                            ci,
+                            TextureOptions::LINEAR,
+                        );
+                        self.custom_logo_tex = Some((img.cache_key, tex));
+                    } else {
+                        self.custom_logo_tex = None;
+                    }
                 }
             } else {
                 self.custom_logo_tex = None;
@@ -588,9 +649,18 @@ impl eframe::App for FossBooksApp {
         self.bridge.snapshot(&mut self.snap);
         if !self.branding_from_disk
             && !self.snap.metrics.company_name.trim().is_empty()
-            && self.branding.company_name != self.snap.metrics.company_name
+            && self.snap.metrics.company_name != "No Company Open"
+            && self.snap.metrics.company_name != self.last_synced_company_name
         {
             self.branding.company_name = self.snap.metrics.company_name.clone();
+            self.last_synced_company_name = self.snap.metrics.company_name.clone();
+        }
+        let auth_locked = self.is_auth_locked();
+        if auth_locked
+            && self.active_tab != OpenTab::CompanySelect
+            && !(self.active_tab == OpenTab::Onboarding && !self.branding_from_disk)
+        {
+            self.active_tab = OpenTab::CompanySelect;
         }
         if let Some(full_inv) = self.snap.pending_invoice_detail.take() {
             let cur = self.invoice_form.invoice_no.trim().to_string();
@@ -657,27 +727,29 @@ impl eframe::App for FossBooksApp {
                             .color(pal.titlebar_text_muted),
                     );
 
-                    let mode_col = match self.snap.write_mode {
-                        WriteMode::ReadOnlyVetting => pal.warn_amber,
-                        WriteMode::UrdExclusive => pal.green,
-                        WriteMode::UrdPrimaryWithQbOutbox => pal.blue_accent,
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(self.snap.write_mode.label())
-                                    .small()
-                                    .strong()
-                                    .color(pal.on_accent),
+                    if !auth_locked {
+                        let mode_col = match self.snap.write_mode {
+                            WriteMode::ReadOnlyVetting => pal.warn_amber,
+                            WriteMode::UrdExclusive => pal.green,
+                            WriteMode::UrdPrimaryWithQbOutbox => pal.blue_accent,
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(self.snap.write_mode.label())
+                                        .small()
+                                        .strong()
+                                        .color(pal.on_accent),
+                                )
+                                .fill(mode_col)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(9)),
                             )
-                            .fill(mode_col)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(9)),
-                        )
-                        .on_hover_text("Click to configure Read-Only / URD-First / QB Outbox mode")
-                        .clicked()
-                    {
-                        self.open_tab(OpenTab::ServerAudit);
+                            .on_hover_text("Click to configure Read-Only / URD-First / QB Outbox mode")
+                            .clicked()
+                        {
+                            self.open_tab(OpenTab::ServerAudit);
+                        }
                     }
 
                     // Draggable spacer before right window controls
@@ -754,15 +826,69 @@ impl eframe::App for FossBooksApp {
             )
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
+                    if auth_locked {
+                        ui.menu_button("File", |ui| {
+                            if ui.button("Open or Restore Company...").clicked() {
+                                self.active_tab = OpenTab::CompanySelect;
+                                ui.close_menu();
+                            }
+                            if !self.branding_from_disk {
+                                if ui.button("Create New Company (Onboarding)...").clicked() {
+                                    self.open_tab(OpenTab::Onboarding);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        ui.menu_button("View", |ui| {
+                            ui.menu_button("Theme", |ui| {
+                                for m in [
+                                    ThemeMode::Light,
+                                    ThemeMode::Dark,
+                                    ThemeMode::System,
+                                    ThemeMode::AutoDayNight,
+                                ] {
+                                    if ui.selectable_label(self.theme_mode == m, m.label()).clicked() {
+                                        self.set_theme_mode(m);
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        });
+                        ui.menu_button("Help", |ui| {
+                            if ui.button("Open FOSSBooks Launcher (Tray Updater)...").clicked() {
+                                match self.updater.open_tray_launcher() {
+                                    Ok(msg) => self.snap.status_message = msg,
+                                    Err(e) => self.snap.status_message = format!("Launcher: {e}"),
+                                }
+                                ui.close_menu();
+                            }
+                            if ui.button("Check for Updates...").clicked() {
+                                self.updater_modal_open = true;
+                                self.updater.check_now(self.updater_settings.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button(format!("About {}...", self.branding.effective_app_name())).clicked() {
+                                self.about_modal_open = true;
+                                ui.close_menu();
+                            }
+                        });
+                        return;
+                    }
                     ui.menu_button("File", |ui| {
                         if ui.button("Open or Restore Company...").clicked() {
                             self.open_tab(OpenTab::CompanySelect);
                             ui.close_menu();
                         }
                         if ui.button("Close Company / Switch Company...").clicked() {
-                            self.signed_in_company_user = None;
+                            self.bridge = Box::new(DisconnectedBridge::default());
+                            self.snap = AppSnapshot::default();
                             self.snap.metrics.company_name = "No Company Open".into();
-                            self.open_tab(OpenTab::CompanySelect);
+                            self.snap.status_message = "Company closed. Sign in to open a company file.".into();
+                            self.signed_in_company_user = None;
+                            self.require_company_login = true;
+                            self.reset_all_views();
+                            self.open_tabs = vec![OpenTab::CompanySelect];
+                            self.active_tab = OpenTab::CompanySelect;
                             ui.close_menu();
                         }
                         if ui.button("Company Onboarding / New Urðarbrunnr DB...").clicked() {
@@ -1129,7 +1255,7 @@ impl eframe::App for FossBooksApp {
             });
 
         // 2. Optional Top Icon Bar
-        if self.show_top_icon_bar {
+        if self.show_top_icon_bar && !auth_locked {
             egui::TopBottomPanel::top("qb_top_icon_bar")
                 .frame(
                     egui::Frame::NONE
@@ -1212,7 +1338,7 @@ impl eframe::App for FossBooksApp {
                             .color(pal.green_dark),
                     );
                     ui.separator();
-                    if is_live_vpn {
+                    if !auth_locked && (is_live_vpn || self.snap.write_guard_read_only) {
                         let (guard_lbl, guard_col) = if self.snap.write_guard_read_only {
                             ("READ-ONLY VETTING", pal.warn_amber)
                         } else {
@@ -1242,7 +1368,7 @@ impl eframe::App for FossBooksApp {
             });
 
         // 4. Classic Dark Navy Left Icon Bar + Open Windows + Inline Balances
-        if self.show_left_icon_bar {
+        if self.show_left_icon_bar && !auth_locked {
             let panel_w = if self.left_bar_collapsed { 48.0 } else { 208.0 };
             egui::SidePanel::left("qb_left_bar")
                 .resizable(false)
@@ -1530,7 +1656,9 @@ impl eframe::App for FossBooksApp {
                             );
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if self.active_tab != OpenTab::Home {
+                                if self.active_tab != OpenTab::Home
+                                    && !(auth_locked && self.active_tab == OpenTab::CompanySelect)
+                                {
                                     if ui
                                         .add(
                                             egui::Button::new(RichText::new(" X ").small().strong())
@@ -1542,11 +1670,11 @@ impl eframe::App for FossBooksApp {
                                         self.close_tab(&cur);
                                     }
                                 }
-                                if is_live_vpn {
+                                if !auth_locked && (is_live_vpn || self.snap.write_guard_read_only) {
                                     let (badge_txt, badge_bg) = if self.snap.write_guard_read_only {
-                                        ("LIVE JB DATA | READ-ONLY VETTING", pal.warn_amber)
+                                        ("READ-ONLY VETTING", pal.warn_amber)
                                     } else {
-                                        ("LIVE JB DATA | READ/WRITE UNLOCKED", pal.danger_red)
+                                        ("LIVE WRITES UNLOCKED", pal.danger_red)
                                     };
                                     if ui
                                         .add(
@@ -1570,6 +1698,27 @@ impl eframe::App for FossBooksApp {
                         });
                     });
 
+                if let Some(err_msg) = self.snap.last_error.clone() {
+                    egui::Frame::NONE
+                        .fill(pal.danger_red)
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Error: {err_msg}"))
+                                        .small()
+                                        .strong()
+                                        .color(pal.on_accent),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("Dismiss").clicked() {
+                                        self.snap.last_error = None;
+                                    }
+                                });
+                            });
+                        });
+                }
+
                 egui::Frame::NONE
                     .fill(pal.workspace_bg)
                     .inner_margin(egui::Margin::same(8))
@@ -1584,37 +1733,40 @@ impl eframe::App for FossBooksApp {
                                     &pal,
                                 ) {
                                     CompanyStartupAction::OpenedCompany(res) => {
-                                        if let Some(mut new_bridge) =
-                                            self.startup.open_company_bridge(&res)
+                                        let bridge_opt = self.startup.open_company_bridge(&res);
+                                        if bridge_opt.is_none()
+                                            && res.kind != CompanyFileKind::StandaloneDemo
                                         {
-                                            new_bridge.set_repaint_ctx(ctx.clone());
-                                            self.bridge = new_bridge;
+                                            self.company_startup.status_msg = format!(
+                                                "Could not connect to '{}' ({}). Verify the file path or DB server.",
+                                                res.company_name, res.file_path
+                                            );
+                                            self.company_startup.status_ok = false;
+                                        } else {
+                                            if let Some(mut new_bridge) = bridge_opt {
+                                                new_bridge.set_repaint_ctx(ctx.clone());
+                                                self.bridge = new_bridge;
+                                            }
                                             self.snap = AppSnapshot::default();
                                             self.snap.transport = self.bridge.transport_kind();
-                                            self.invoice_form = InvoiceFormState::default();
-                                            self.receive_payments = ReceivePaymentsState::default();
-                                            self.sales_order = SalesOrderState::default();
-                                            self.purchase_order = PurchaseOrderState::default();
-                                            self.bills = BillsState::default();
-                                            self.banking = BankingState::default();
-                                        }
-                                        self.signed_in_company_user = Some(res.signed_in_user.clone());
-                                        self.snap.status_message = res.message.clone();
-                                        self.snap.live_company_file = res.file_path.clone();
-                                        refresh_all(self.bridge.as_mut());
-                                        self.bridge.snapshot(&mut self.snap);
-                                        self.close_tab(&OpenTab::CompanySelect);
-                                        if res.kind == CompanyFileKind::QuickBooksQbw {
-                                            self.onboarding.qb_source_path = res.file_path.clone();
-                                            if self.onboarding.company_name.trim().is_empty() {
-                                                self.onboarding.company_name = res.company_name.clone();
+                                            self.reset_all_views();
+                                            self.signed_in_company_user = Some(res.signed_in_user.clone());
+                                            self.snap.status_message = res.message.clone();
+                                            self.snap.live_company_file = res.file_path.clone();
+                                            if !res.company_name.trim().is_empty() {
+                                                self.snap.metrics.company_name = res.company_name.clone();
                                             }
-                                            if self.snap.accounts.is_empty() && self.snap.customers.is_empty() {
-                                                self.open_tab(OpenTab::Onboarding);
-                                            } else {
-                                                self.open_tab(OpenTab::Home);
+                                            refresh_all(self.bridge.as_mut());
+                                            self.bridge.snapshot(&mut self.snap);
+                                            self.open_tabs.retain(|t| *t != OpenTab::CompanySelect);
+                                            if res.kind == CompanyFileKind::QuickBooksQbw {
+                                                self.onboarding.qb_source_path = res.file_path.clone();
+                                                if self.onboarding.company_name.trim().is_empty()
+                                                    || self.onboarding.company_name == "My Company LLC"
+                                                {
+                                                    self.onboarding.company_name = res.company_name.clone();
+                                                }
                                             }
-                                        } else {
                                             self.open_tab(OpenTab::Home);
                                         }
                                     }
@@ -1754,7 +1906,7 @@ impl eframe::App for FossBooksApp {
                                         self.email_modal_open = true;
                                     }
                                     InvoiceAction::PrintPreview => {
-                                        let inv = self.invoice_form.build_invoice();
+                                        let inv = self.invoice_form.build_invoice_with_snap(&self.snap);
                                         let cust_email = self
                                             .snap
                                             .customers
@@ -1917,10 +2069,12 @@ impl eframe::App for FossBooksApp {
                                         self.open_print_preview(doc, String::new());
                                     }
                                     ReportAction::ExportCsv { filename, csv } => {
-                                        ctx.copy_text(csv.clone());
                                         match self.printer.save_csv_report(&filename, &csv) {
                                             Ok(msg) => self.snap.status_message = msg,
-                                            Err(e) => self.snap.status_message = format!("CSV export failed: {e}"),
+                                            Err(e) => {
+                                                ctx.copy_text(csv);
+                                                self.snap.status_message = format!("CSV copied to clipboard (save unavailable: {e})");
+                                            }
                                         }
                                     }
                                     ReportAction::None => {}
@@ -1942,21 +2096,34 @@ impl eframe::App for FossBooksApp {
                                     TeamChatAction::OpenInvoice { ref_number, txn_id } => {
                                         self.open_invoice_ref(ref_number, txn_id);
                                     }
+                                    TeamChatAction::OpenSalesOrder(ref_or_id) => {
+                                        if let Some(idx) = self.snap.sales_orders.iter().position(|so| {
+                                            so.header.ref_number.eq_ignore_ascii_case(&ref_or_id)
+                                                || so.header.txn_id == ref_or_id
+                                        }) {
+                                            self.sales_order.selected_idx = idx;
+                                        }
+                                        self.open_tab(OpenTab::SalesOrders);
+                                    }
                                     TeamChatAction::None => {}
                                 }
                             }
                             OpenTab::FormDesigner => {
-                                if let FormDesignerAction::OpenPrintPreview(doc) =
-                                    render_form_designer(
-                                        ui,
-                                        &mut self.form_designer,
-                                        &mut self.branding,
-                                        &self.snap,
-                                        self.printer.as_ref(),
-                                        &pal,
-                                    )
-                                {
-                                    self.open_print_preview(doc, String::new());
+                                match render_form_designer(
+                                    ui,
+                                    &mut self.form_designer,
+                                    &mut self.branding,
+                                    &self.snap,
+                                    self.printer.as_ref(),
+                                    &pal,
+                                ) {
+                                    FormDesignerAction::OpenPrintPreview(doc) => {
+                                        self.open_print_preview(doc, String::new());
+                                    }
+                                    FormDesignerAction::SavedBranding => {
+                                        self.branding_from_disk = true;
+                                    }
+                                    FormDesignerAction::None => {}
                                 }
                             }
                             OpenTab::Onboarding => {
@@ -2007,53 +2174,64 @@ impl eframe::App for FossBooksApp {
                     let mut pick_cust: Option<String> = None;
                     let mut pick_vend: Option<String> = None;
                     let mut pick_inv: Option<(usize, String)> = None;
-                    for c in self
-                        .snap
-                        .customers
-                        .iter()
-                        .filter(|c| q.is_empty() || c.name.to_ascii_lowercase().contains(&q))
-                        .take(18)
-                    {
-                        if ui
-                            .selectable_label(false, format!("[Customer] {} ({})", c.name, c.balance))
-                            .clicked()
-                        {
-                            pick_cust = Some(c.list_id.clone());
-                        }
-                    }
-                    for v in self
-                        .snap
-                        .vendors
-                        .iter()
-                        .filter(|v| q.is_empty() || v.name.to_ascii_lowercase().contains(&q))
-                        .take(10)
-                    {
-                        if ui
-                            .selectable_label(false, format!("[Vendor] {} ({})", v.name, v.balance))
-                            .clicked()
-                        {
-                            pick_vend = Some(v.list_id.clone());
-                        }
-                    }
-                    for (idx, inv) in self.snap.invoices.iter().enumerate() {
-                        if q.is_empty()
-                            || inv.header.ref_number.to_ascii_lowercase().contains(&q)
-                            || inv.header.entity_name.to_ascii_lowercase().contains(&q)
-                        {
-                            if ui
-                                .selectable_label(
-                                    false,
-                                    format!(
-                                        "[Invoice #{}] {} - {}",
-                                        inv.header.ref_number, inv.header.entity_name, inv.total
-                                    ),
-                                )
-                                .clicked()
+                    egui::ScrollArea::vertical()
+                        .id_salt("fb_quick_find_scroll")
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            for c in self
+                                .snap
+                                .customers
+                                .iter()
+                                .filter(|c| q.is_empty() || c.name.to_ascii_lowercase().contains(&q))
+                                .take(18)
                             {
-                                pick_inv = Some((idx, inv.header.ref_number.clone()));
+                                if ui
+                                    .selectable_label(false, format!("[Customer] {} ({})", c.name, c.balance))
+                                    .clicked()
+                                {
+                                    pick_cust = Some(c.list_id.clone());
+                                }
                             }
-                        }
-                    }
+                            for v in self
+                                .snap
+                                .vendors
+                                .iter()
+                                .filter(|v| q.is_empty() || v.name.to_ascii_lowercase().contains(&q))
+                                .take(10)
+                            {
+                                if ui
+                                    .selectable_label(false, format!("[Vendor] {} ({})", v.name, v.balance))
+                                    .clicked()
+                                {
+                                    pick_vend = Some(v.list_id.clone());
+                                }
+                            }
+                            for (idx, inv) in self
+                                .snap
+                                .invoices
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, inv)| {
+                                    q.is_empty()
+                                        || inv.header.ref_number.to_ascii_lowercase().contains(&q)
+                                        || inv.header.entity_name.to_ascii_lowercase().contains(&q)
+                                })
+                                .take(30)
+                            {
+                                if ui
+                                    .selectable_label(
+                                        false,
+                                        format!(
+                                            "[Invoice #{}] {} - {}",
+                                            inv.header.ref_number, inv.header.entity_name, inv.total
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    pick_inv = Some((idx, inv.header.ref_number.clone()));
+                                }
+                            }
+                        });
                     if let Some(cid) = pick_cust {
                         self.customer_center.selected_id = Some(cid.clone());
                         self.bridge.send(RpcRequest::GetCustomerTxns { customer_id: cid });
@@ -2064,8 +2242,11 @@ impl eframe::App for FossBooksApp {
                         self.open_tab(OpenTab::VendorCenter);
                         self.find_modal_open = false;
                     } else if let Some((idx, ref_num)) = pick_inv {
-                        let inv = self.snap.invoices[idx].clone();
-                        let tid = Some(inv.header.txn_id.clone());
+                        let tid = self
+                            .snap
+                            .invoices
+                            .get(idx)
+                            .map(|inv| inv.header.txn_id.clone());
                         self.open_invoice_ref(ref_num, tid);
                         self.find_modal_open = false;
                     }
@@ -2100,26 +2281,49 @@ impl eframe::App for FossBooksApp {
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
+                        let to_trimmed = self.email_to.trim().to_string();
+                        let to_valid = !to_trimmed.is_empty() && to_trimmed.contains('@');
                         if ui
                             .add(egui::Button::new(RichText::new("Open Editable Draft in Outlook").color(pal.on_accent)).fill(pal.green))
                             .clicked()
                         {
-                            self.bridge.send(RpcRequest::EmailInvoice {
-                                invoice_ref: self.invoice_form.invoice_no.clone(),
-                                to_email: self.email_to.clone(),
-                                subject: self.email_subject.clone(),
-                                body: self.email_body.clone(),
-                                use_o365_graph: false,
-                            });
+                            if !to_valid {
+                                self.snap.last_email_result = Some((
+                                    false,
+                                    "Validation".into(),
+                                    "Enter a valid recipient email address first.".into(),
+                                ));
+                            } else {
+                                let inv = self.invoice_form.build_invoice_with_snap(&self.snap);
+                                let doc = build_invoice_doc_branded(&self.branding, &inv);
+                                match self.printer.email_pdf_draft(&doc, &to_trimmed) {
+                                    Ok(msg) => {
+                                        self.snap.last_email_result =
+                                            Some((true, "Outlook Draft + PDF".into(), msg));
+                                    }
+                                    Err(e) => {
+                                        self.snap.last_email_result =
+                                            Some((false, "Outlook Draft".into(), e));
+                                    }
+                                }
+                            }
                         }
                         if ui.button("Send via O365 Graph").clicked() {
-                            self.bridge.send(RpcRequest::EmailInvoice {
-                                invoice_ref: self.invoice_form.invoice_no.clone(),
-                                to_email: self.email_to.clone(),
-                                subject: self.email_subject.clone(),
-                                body: self.email_body.clone(),
-                                use_o365_graph: true,
-                            });
+                            if !to_valid {
+                                self.snap.last_email_result = Some((
+                                    false,
+                                    "Validation".into(),
+                                    "Enter a valid recipient email address first.".into(),
+                                ));
+                            } else {
+                                self.bridge.send(RpcRequest::EmailInvoice {
+                                    invoice_ref: self.invoice_form.invoice_no.clone(),
+                                    to_email: to_trimmed,
+                                    subject: self.email_subject.clone(),
+                                    body: self.email_body.clone(),
+                                    use_o365_graph: true,
+                                });
+                            }
                         }
                         if ui.button("Close").clicked() {
                             self.email_modal_open = false;

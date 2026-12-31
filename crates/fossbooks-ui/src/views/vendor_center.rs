@@ -1,4 +1,4 @@
-use crate::client::{AppSnapshot, BackendBridge};
+use crate::client::{AppSnapshot, BackendBridge, VENDORS_PAGE};
 use crate::icons::{paint_icon, QbIcon};
 use crate::theme::QbPalette;
 use crate::views::OpenTab;
@@ -150,7 +150,13 @@ pub fn render_vendor_center(
                                 .vendors
                                 .iter()
                                 .filter(|v| !state.active_only || v.is_active)
-                                .filter(|v| q.is_empty() || v.name.to_ascii_lowercase().contains(&q))
+                                .filter(|v| {
+                                    q.is_empty()
+                                        || v.name.to_ascii_lowercase().contains(&q)
+                                        || v.company_name.to_ascii_lowercase().contains(&q)
+                                        || v.phone.to_ascii_lowercase().contains(&q)
+                                        || v.email.to_ascii_lowercase().contains(&q)
+                                })
                                 .collect();
 
                             TableBuilder::new(ui)
@@ -428,7 +434,7 @@ pub fn render_vendor_center(
                             v.company_name = v.name.clone();
                         }
                         bridge.send(RpcRequest::SaveVendor(v));
-                        bridge.send(RpcRequest::ListVendors(Default::default()));
+                        bridge.send(RpcRequest::ListVendors(VENDORS_PAGE));
                         state.edit_modal_open = false;
                     }
                     if ui.button("Cancel").clicked() {

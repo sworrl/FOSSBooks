@@ -34,6 +34,7 @@ pub enum TeamChatAction {
         ref_number: String,
         txn_id: Option<String>,
     },
+    OpenSalesOrder(String),
 }
 
 pub fn render_team_chat(
@@ -202,9 +203,8 @@ pub fn render_team_chat(
                                 .chat_messages
                                 .iter()
                                 .filter(|m| {
-                                    state.active_channel == "#handoffs" && m.attachment.is_some()
+                                    (state.active_channel == "#handoffs" && m.attachment.is_some())
                                         || m.channel == state.active_channel
-                                        || state.active_channel == "#floor-dispatch"
                                 })
                                 .collect();
 
@@ -288,6 +288,9 @@ pub fn render_team_chat(
                                                                         txn_id: Some(att.record_id.clone()),
                                                                     };
                                                                 }
+                                                                SharedRecordKind::SalesOrder => {
+                                                                    act = TeamChatAction::OpenSalesOrder(att.ref_number.clone());
+                                                                }
                                                                 _ => {}
                                                             }
                                                         }
@@ -334,7 +337,9 @@ pub fn render_team_chat(
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Attach Item:").small().color(pal.text_muted));
                             for (idx, lbl) in [(0usize, "None"), (1, "Customer"), (2, "Invoice")] {
-                                ui.selectable_value(&mut state.picker_kind, idx, lbl);
+                                if ui.selectable_value(&mut state.picker_kind, idx, lbl).changed() {
+                                    state.picker_idx = 0;
+                                }
                             }
                             if state.picker_kind == 1 && !snap.customers.is_empty() {
                                 let idx = state.picker_idx.min(snap.customers.len() - 1);

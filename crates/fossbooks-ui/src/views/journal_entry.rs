@@ -61,15 +61,21 @@ pub fn render_journal_entry(
 
     let mut dr_cents = 0i64;
     let mut cr_cents = 0i64;
+    let mut has_negative = false;
+    let mut missing_account = false;
     for l in &state.lines {
-        if let Ok(d) = Money::from_str_dollars(&l.debit_str) {
-            dr_cents += d.cents().max(0);
+        let d_cents = Money::from_str_dollars(&l.debit_str).map(|m| m.cents()).unwrap_or(0);
+        let c_cents = Money::from_str_dollars(&l.credit_str).map(|m| m.cents()).unwrap_or(0);
+        if d_cents < 0 || c_cents < 0 {
+            has_negative = true;
         }
-        if let Ok(c) = Money::from_str_dollars(&l.credit_str) {
-            cr_cents += c.cents().max(0);
+        if (d_cents != 0 || c_cents != 0) && l.account_id.trim().is_empty() {
+            missing_account = true;
         }
+        dr_cents = dr_cents.saturating_add(d_cents.max(0));
+        cr_cents = cr_cents.saturating_add(c_cents.max(0));
     }
-    let balanced = dr_cents == cr_cents && dr_cents > 0;
+    let balanced = !has_negative && !missing_account && dr_cents == cr_cents && dr_cents > 0;
 
     egui::Frame::NONE
         .fill(pal.ribbon_bg)
@@ -81,7 +87,11 @@ pub fn render_journal_entry(
                 paint_icon(ui.painter(), ir, QbIcon::ChartOfAccounts, pal.is_dark);
                 ui.strong(RichText::new("MAKE GENERAL JOURNAL ENTRIES").color(pal.domain_title));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (badge_txt, badge_col) = if balanced {
+                    let (badge_txt, badge_col) = if has_negative {
+                        ("NEGATIVE AMOUNT INVALID", pal.danger_red)
+                    } else if missing_account {
+                        ("SELECT ACCOUNT", pal.danger_red)
+                    } else if balanced {
                         ("BALANCED", pal.green)
                     } else if dr_cents == 0 && cr_cents == 0 {
                         ("ENTER AMOUNTS", pal.warn_amber)
@@ -224,6 +234,13 @@ pub fn render_journal_entry(
                                 };
                                 bridge.send(RpcRequest::PostJournalEntry(je));
                                 bridge.send(RpcRequest::ListAccounts);
+                                for r in &mut state.lines {
+                                    r.debit_str = "0.00".into();
+                                    r.credit_str = "0.00".into();
+                                    r.memo.clear();
+                                    r.entity_name.clear();
+                                }
+                                state.entry_no = format!("JE-{}", Utc::now().timestamp() % 9000 + 1000);
                             }
                         });
                     });

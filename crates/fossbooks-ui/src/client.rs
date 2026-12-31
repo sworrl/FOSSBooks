@@ -20,6 +20,25 @@ use fossbooks_proto::{
 };
 use std::collections::BTreeMap;
 
+pub const CUSTOMERS_PAGE: PageRequest = PageRequest { offset: 0, limit: 5000 };
+pub const VENDORS_PAGE: PageRequest = PageRequest { offset: 0, limit: 2000 };
+pub const ITEMS_PAGE: PageRequest = PageRequest { offset: 0, limit: 5000 };
+pub const TXNS_PAGE: PageRequest = PageRequest { offset: 0, limit: 500 };
+
+/// Inert bridge used before company sign-in and after Close Company so zero demo/DB data leaks.
+#[derive(Default)]
+pub struct DisconnectedBridge;
+
+impl BackendBridge for DisconnectedBridge {
+    fn transport_kind(&self) -> ClientTransportKind {
+        ClientTransportKind::RdsNamedPipe
+    }
+    fn send(&mut self, _req: RpcRequest) {}
+    fn poll(&mut self) -> Vec<RpcResponse> {
+        Vec::new()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppSnapshot {
     pub transport: ClientTransportKind,
@@ -54,6 +73,7 @@ pub struct AppSnapshot {
     pub last_condense: Option<CondenseReportDto>,
     pub write_guard_read_only: bool,
     pub write_guard_note: String,
+    pub last_error: Option<String>,
     pub live_endpoint: String,
     pub live_company_file: String,
     pub urd_entity_counts: BTreeMap<String, u64>,
@@ -118,6 +138,7 @@ impl Default for AppSnapshot {
             company_users: Vec::new(),
             last_backup: None,
             last_condense: None,
+            last_error: None,
             write_guard_read_only: true,
             write_guard_note: "Read-Only Vetting Guard active".into(),
             live_endpoint: String::new(),
@@ -395,13 +416,16 @@ pub fn apply_response(snap: &mut AppSnapshot, resp: RpcResponse) {
         }
         RpcResponse::Error { code, message } => {
             snap.invoice_loading_ref = None;
-            if code == 423 || message.contains("READ-ONLY") {
+            let upper = message.to_ascii_uppercase();
+            if code == 403 || code == 423 || upper.contains("READ-ONLY") {
                 snap.blocked_writes.insert(0, message.clone());
                 if snap.blocked_writes.len() > 25 {
                     snap.blocked_writes.truncate(25);
                 }
             }
-            snap.status_message = format!("Error {code}: {message}");
+            let err_txt = format!("Error {code}: {message}");
+            snap.last_error = Some(err_txt.clone());
+            snap.status_message = err_txt;
         }
     }
 }
@@ -1134,20 +1158,16 @@ impl BackendBridge for LocalDemoBridge {
 }
 
 pub fn refresh_all(bridge: &mut dyn BackendBridge) {
-    let p_customers = PageRequest { offset: 0, limit: 3000 };
-    let p_vendors = PageRequest { offset: 0, limit: 1000 };
-    let p_items = PageRequest { offset: 0, limit: 1000 };
-    let p = PageRequest { offset: 0, limit: 250 };
     bridge.send(RpcRequest::Ping);
     bridge.send(RpcRequest::GetMetrics);
     bridge.send(RpcRequest::ListAccounts);
-    bridge.send(RpcRequest::ListCustomers(p_customers));
-    bridge.send(RpcRequest::ListVendors(p_vendors));
-    bridge.send(RpcRequest::ListItems(p_items));
-    bridge.send(RpcRequest::ListInvoices(p));
-    bridge.send(RpcRequest::ListSalesOrders(p));
-    bridge.send(RpcRequest::ListPurchaseOrders(p));
-    bridge.send(RpcRequest::ListBills(p));
+    bridge.send(RpcRequest::ListCustomers(CUSTOMERS_PAGE));
+    bridge.send(RpcRequest::ListVendors(VENDORS_PAGE));
+    bridge.send(RpcRequest::ListItems(ITEMS_PAGE));
+    bridge.send(RpcRequest::ListInvoices(TXNS_PAGE));
+    bridge.send(RpcRequest::ListSalesOrders(TXNS_PAGE));
+    bridge.send(RpcRequest::ListPurchaseOrders(TXNS_PAGE));
+    bridge.send(RpcRequest::ListBills(TXNS_PAGE));
     bridge.send(RpcRequest::ListLookups);
     bridge.send(RpcRequest::ListSessions);
     bridge.send(RpcRequest::ListDirectoryUsers);

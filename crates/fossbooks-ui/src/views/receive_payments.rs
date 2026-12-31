@@ -1,4 +1,4 @@
-use crate::client::{AppSnapshot, BackendBridge};
+use crate::client::{AppSnapshot, BackendBridge, CUSTOMERS_PAGE, TXNS_PAGE};
 use crate::icons::{paint_icon, QbIcon};
 use crate::theme::QbPalette;
 use chrono::Utc;
@@ -301,10 +301,21 @@ pub fn render_receive_payments(
                                         });
                                     });
                                     row.col(|ui| {
-                                        let slot = state.applied_map.entry(tid.clone()).or_default();
-                                        let r = ui.add(egui::TextEdit::singleline(slot).desired_width(95.0));
-                                        if r.changed() && slot.trim().is_empty() {
-                                            state.applied_map.remove(tid);
+                                        if let Some(slot) = state.applied_map.get_mut(tid) {
+                                            let r = ui.add(egui::TextEdit::singleline(slot).desired_width(95.0));
+                                            if r.changed() && slot.trim().is_empty() {
+                                                state.applied_map.remove(tid);
+                                            }
+                                        } else {
+                                            let mut tmp = String::new();
+                                            let r = ui.add(
+                                                egui::TextEdit::singleline(&mut tmp)
+                                                    .hint_text("0.00")
+                                                    .desired_width(95.0),
+                                            );
+                                            if r.changed() && !tmp.trim().is_empty() {
+                                                state.applied_map.insert(tid.clone(), tmp);
+                                            }
                                         }
                                     });
                                 });
@@ -325,13 +336,24 @@ pub fn render_receive_payments(
         .sum();
     let unused_cents = (pmt_total.cents() - applied_cents).max(0);
 
-    let build_pmt = |s: &ReceivePaymentsState| -> Option<ReceivePayment> {
-        let amt = Money::from_str_dollars(&s.amount_str).ok()?;
+    let build_pmt = |s: &ReceivePaymentsState| -> Result<ReceivePayment, String> {
+        if s.customer_id.trim().is_empty() {
+            return Err("Select a customer before saving a payment.".into());
+        }
+        let amt = Money::from_str_dollars(&s.amount_str)
+            .map_err(|_| "Enter a valid positive payment amount.".to_string())?;
         if amt.cents() <= 0 {
-            return None;
+            return Err("Payment amount must be greater than $0.00.".into());
+        }
+        if applied_cents > amt.cents() {
+            return Err(format!(
+                "Applied total ({}) exceeds payment amount ({}).",
+                Money(applied_cents),
+                amt
+            ));
         }
         let date = chrono::NaiveDate::parse_from_str(s.date_str.trim(), "%Y-%m-%d")
-            .unwrap_or_else(|_| Utc::now().date_naive());
+            .map_err(|_| "Enter payment date as YYYY-MM-DD.".to_string())?;
         let now = Utc::now();
         let mut applied = Vec::new();
         for (tid, amt_str) in &s.applied_map {
@@ -351,7 +373,28 @@ pub fn render_receive_payments(
                 }
             }
         }
-        Some(ReceivePayment {
+        let dep_acct = if !s.deposit_to_id.is_empty()
+            && snap.accounts.iter().any(|a| a.list_id == s.deposit_to_id)
+        {
+            s.deposit_to_id.clone()
+        } else {
+            snap.accounts
+                .iter()
+                .find(|a| {
+                    matches!(
+                        a.account_type,
+                        fossbooks_core::AccountType::OtherCurrentAsset | fossbooks_core::AccountType::Bank
+                    ) && a.name.to_ascii_lowercase().contains("undeposited")
+                })
+                .or_else(|| {
+                    snap.accounts
+                        .iter()
+                        .find(|a| a.account_type == fossbooks_core::AccountType::Bank)
+                })
+                .map(|a| a.list_id.clone())
+                .unwrap_or_else(|| s.deposit_to_id.clone())
+        };
+        Ok(ReceivePayment {
             header: TxnHeader {
                 txn_id: String::new(),
                 edit_sequence: 0,
@@ -362,7 +405,7 @@ pub fn render_receive_payments(
                 ship_date: None,
                 entity_id: s.customer_id.clone(),
                 entity_name: s.customer_name.clone(),
-                account_id: s.deposit_to_id.clone(),
+                account_id: dep_acct.clone(),
                 class_name: String::new(),
                 po_number: String::new(),
                 terms_name: String::new(),
@@ -375,7 +418,7 @@ pub fn render_receive_payments(
                 is_closed: true,
             },
             payment_method: s.payment_method.clone(),
-            deposit_to_account_id: s.deposit_to_id.clone(),
+            deposit_to_account_id: dep_acct,
             total_amount: amt,
             applied,
             unused_credit: Money(unused_cents),
@@ -399,22 +442,32 @@ pub fn render_receive_payments(
                         .add(egui::Button::new(RichText::new("Save & Close").strong().color(pal.on_accent)).fill(pal.green))
                         .clicked()
                     {
-                        if let Some(pmt) = build_pmt(state) {
-                            bridge.send(RpcRequest::PostReceivePayment(pmt));
-                            bridge.send(RpcRequest::ListCustomers(Default::default()));
-                            bridge.send(RpcRequest::ListInvoices(Default::default()));
-                            bridge.send(RpcRequest::ListAccounts);
-                            act = ReceivePaymentsAction::CloseTab;
+                        match build_pmt(state) {
+                            Ok(pmt) => {
+                                bridge.send(RpcRequest::PostReceivePayment(pmt));
+                                bridge.send(RpcRequest::ListCustomers(CUSTOMERS_PAGE));
+                                bridge.send(RpcRequest::ListInvoices(TXNS_PAGE));
+                                bridge.send(RpcRequest::ListAccounts);
+                                act = ReceivePaymentsAction::CloseTab;
+                            }
+                            Err(e) => {
+                                state.memo = e;
+                            }
                         }
                     }
                     if ui.button("Save & New").clicked() {
-                        if let Some(pmt) = build_pmt(state) {
-                            bridge.send(RpcRequest::PostReceivePayment(pmt));
-                            bridge.send(RpcRequest::ListCustomers(Default::default()));
-                            bridge.send(RpcRequest::ListInvoices(Default::default()));
-                            bridge.send(RpcRequest::ListAccounts);
-                            state.applied_map.clear();
-                            state.amount_str = "0.00".into();
+                        match build_pmt(state) {
+                            Ok(pmt) => {
+                                bridge.send(RpcRequest::PostReceivePayment(pmt));
+                                bridge.send(RpcRequest::ListCustomers(CUSTOMERS_PAGE));
+                                bridge.send(RpcRequest::ListInvoices(TXNS_PAGE));
+                                bridge.send(RpcRequest::ListAccounts);
+                                state.applied_map.clear();
+                                state.amount_str = "0.00".into();
+                            }
+                            Err(e) => {
+                                state.memo = e;
+                            }
                         }
                     }
                 });

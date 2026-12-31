@@ -750,7 +750,7 @@ pub fn wholesale_coa_starter() -> Vec<Account> {
         acct("acct-ap", "20000", "Accounts Payable", AccountType::AccountsPayable, "Unpaid vendor bills", 6_180_000),
         acct("acct-custdep", "24700", "Customer Deposits", AccountType::OtherCurrentLiability, "Customer deposits not yet earned", 0),
         acct("acct-salestax", "25500", "Sales Tax Payable", AccountType::OtherCurrentLiability, "Collected sales tax owed", 285_000),
-        acct("acct-retained", "32000", "Retained Earnings", AccountType::Equity, "Accumulated company equity", 134_760_000),
+        acct("acct-retained", "32000", "Retained Earnings", AccountType::Equity, "Accumulated company equity", 77_962_000),
         acct("acct-sales", "47900", "Sales", AccountType::Income, "Gross receipts from wholesale sales", 318_500_000),
         acct("acct-salesdisc", "48300", "Sales Discounts", AccountType::Income, "Discounts given to wholesale customers", -1_420_000),
         acct("acct-shipping", "48900", "Shipping and Delivery Income", AccountType::Income, "Freight and delivery income", 2_190_000),

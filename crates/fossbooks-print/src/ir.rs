@@ -1237,7 +1237,7 @@ pub fn build_sales_order_doc_branded(branding: &FormBranding, so: &SalesOrder) -
         lines: so.lines.clone(),
         subtotal: so.subtotal,
         tax_rate_bps: 0,
-        tax_amount: Money::ZERO,
+        tax_amount: so.tax_amount,
         total: so.total,
         applied_payments: Money::ZERO,
         balance_remaining: so.total,
@@ -1263,132 +1263,161 @@ pub fn build_sales_order_doc(company_name: &str, so: &SalesOrder) -> PrintDoc {
     build_sales_order_doc_branded(&branding, so)
 }
 
-/// Builds a branded Purchase Order PrintDoc.
+/// Builds a branded multi-page Purchase Order PrintDoc (paginates all lines without truncation).
 pub fn build_purchase_order_doc_branded(branding: &FormBranding, po: &PurchaseOrder) -> PrintDoc {
     let mut doc = PrintDoc::new_letter(format!("Purchase Order #{}", po.header.ref_number));
-    let mut ops = Vec::new();
     let kind = if branding.purchase_order_title.trim().is_empty() {
         "PURCHASE ORDER"
     } else {
         branding.purchase_order_title.trim()
     };
-    let hdr_bottom = push_branded_header(
-        &mut ops,
-        branding,
-        kind,
-        &po.header.ref_number,
-        &po.header.txn_date.to_string(),
-        1,
-        1,
-    );
-    let vendor_y = hdr_bottom.max(106.0);
-    ops.push(DrawOp::FillRect {
-        x: 36.0,
-        y: vendor_y,
-        w: 540.0,
-        h: 16.0,
-        rgb: branding.band_fill_rgb,
-    });
-    ops.push(DrawOp::StrokeRect {
-        x: 36.0,
-        y: vendor_y,
-        w: 540.0,
-        h: 44.0,
-        rgb: branding.border_rgb,
-        width_pt: 0.75,
-    });
-    ops.push(DrawOp::Text {
-        x: 44.0,
-        y: vendor_y + 4.0,
-        size_pt: 7.5,
-        bold: true,
-        align: TextAlign::Left,
-        rgb: branding.primary_rgb,
-        text: "VENDOR".into(),
-    });
-    ops.push(DrawOp::Text {
-        x: 44.0,
-        y: vendor_y + 22.0,
-        size_pt: 10.0,
-        bold: true,
-        align: TextAlign::Left,
-        rgb: DARK_INK,
-        text: po.header.entity_name.clone(),
-    });
-    if !po.header.terms_name.trim().is_empty() || !po.header.ship_via.trim().is_empty() {
-        ops.push(DrawOp::Text {
-            x: 566.0,
-            y: vendor_y + 23.0,
-            size_pt: 8.5,
-            bold: false,
-            align: TextAlign::Right,
-            rgb: MUTED_INK,
-            text: format!("Terms: {}  |  Ship Via: {}", po.header.terms_name, po.header.ship_via),
-        });
+    let first_cap = 22usize;
+    let cont_cap = 30usize;
+    let mut chunks: Vec<(usize, usize)> = Vec::new();
+    if po.lines.is_empty() {
+        chunks.push((0, 0));
+    } else {
+        let mut s = 0usize;
+        while s < po.lines.len() {
+            let cap = if chunks.is_empty() { first_cap } else { cont_cap };
+            let e = (s + cap).min(po.lines.len());
+            chunks.push((s, e));
+            s = e;
+        }
     }
+    let total_pages = chunks.len();
+    for (p_idx, (start, end)) in chunks.into_iter().enumerate() {
+        let is_first = p_idx == 0;
+        let is_last = p_idx + 1 == total_pages;
+        let mut ops = Vec::new();
+        let hdr_bottom = push_branded_header(
+            &mut ops,
+            branding,
+            kind,
+            &po.header.ref_number,
+            &po.header.txn_date.to_string(),
+            p_idx + 1,
+            total_pages,
+        );
+        let table_y = if is_first {
+            let vendor_y = hdr_bottom.max(106.0);
+            ops.push(DrawOp::FillRect {
+                x: 36.0,
+                y: vendor_y,
+                w: 540.0,
+                h: 16.0,
+                rgb: branding.band_fill_rgb,
+            });
+            ops.push(DrawOp::StrokeRect {
+                x: 36.0,
+                y: vendor_y,
+                w: 540.0,
+                h: 44.0,
+                rgb: branding.border_rgb,
+                width_pt: 0.75,
+            });
+            ops.push(DrawOp::Text {
+                x: 44.0,
+                y: vendor_y + 4.0,
+                size_pt: 7.5,
+                bold: true,
+                align: TextAlign::Left,
+                rgb: branding.primary_rgb,
+                text: "VENDOR".into(),
+            });
+            ops.push(DrawOp::Text {
+                x: 44.0,
+                y: vendor_y + 22.0,
+                size_pt: 10.0,
+                bold: true,
+                align: TextAlign::Left,
+                rgb: DARK_INK,
+                text: truncate_chars(&po.header.entity_name, 42),
+            });
+            if !po.header.terms_name.trim().is_empty() || !po.header.ship_via.trim().is_empty() {
+                ops.push(DrawOp::Text {
+                    x: 566.0,
+                    y: vendor_y + 23.0,
+                    size_pt: 8.5,
+                    bold: false,
+                    align: TextAlign::Right,
+                    rgb: MUTED_INK,
+                    text: truncate_chars(
+                        &format!("Terms: {}  |  Ship Via: {}", po.header.terms_name, po.header.ship_via),
+                        40,
+                    ),
+                });
+            }
+            vendor_y + 54.0
+        } else {
+            hdr_bottom.max(106.0)
+        };
 
-    let table_y = vendor_y + 54.0;
-    push_line_table_header(&mut ops, branding, table_y);
-    let mut y = table_y + 18.0;
-    for (idx, line) in po.lines.iter().take(24).enumerate() {
-        push_line_row(&mut ops, branding, idx, line, y, 18.0);
-        y += 18.0;
+        push_line_table_header(&mut ops, branding, table_y);
+        let mut y = table_y + 18.0;
+        for (idx, line) in po.lines[start..end].iter().enumerate() {
+            push_line_row(&mut ops, branding, start + idx, line, y, 18.0);
+            y += 18.0;
+        }
+        if is_last {
+            let tot_y = (y + 12.0).min(690.0);
+            ops.push(DrawOp::FillRect {
+                x: 376.0,
+                y: tot_y,
+                w: 200.0,
+                h: 28.0,
+                rgb: branding.band_fill_rgb,
+            });
+            ops.push(DrawOp::StrokeRect {
+                x: 376.0,
+                y: tot_y,
+                w: 200.0,
+                h: 28.0,
+                rgb: branding.border_rgb,
+                width_pt: 0.8,
+            });
+            ops.push(DrawOp::Text {
+                x: 386.0,
+                y: tot_y + 8.0,
+                size_pt: 9.5,
+                bold: true,
+                align: TextAlign::Left,
+                rgb: DARK_INK,
+                text: "TOTAL".into(),
+            });
+            ops.push(DrawOp::Text {
+                x: 566.0,
+                y: tot_y + 7.0,
+                size_pt: 11.5,
+                bold: true,
+                align: TextAlign::Right,
+                rgb: branding.accent_rgb,
+                text: po.total.to_string(),
+            });
+            if branding.show_signature_line {
+                let sig_y = (tot_y + 24.0).min(716.0);
+                ops.push(DrawOp::Line {
+                    x1: 36.0,
+                    y1: sig_y + 12.0,
+                    x2: 246.0,
+                    y2: sig_y + 12.0,
+                    rgb: DARK_INK,
+                    width_pt: 0.8,
+                });
+                ops.push(DrawOp::Text {
+                    x: 36.0,
+                    y: sig_y + 16.0,
+                    size_pt: 7.5,
+                    bold: false,
+                    align: TextAlign::Left,
+                    rgb: MUTED_INK,
+                    text: "Buyer Approval Signature & Date".into(),
+                });
+            }
+        }
+        push_branded_footer(&mut ops, branding, None);
+        doc.pages.push(PrintPage { ops });
     }
-    ops.push(DrawOp::FillRect {
-        x: 376.0,
-        y: (y + 12.0).min(690.0),
-        w: 200.0,
-        h: 28.0,
-        rgb: branding.band_fill_rgb,
-    });
-    ops.push(DrawOp::StrokeRect {
-        x: 376.0,
-        y: (y + 12.0).min(690.0),
-        w: 200.0,
-        h: 28.0,
-        rgb: branding.border_rgb,
-        width_pt: 0.8,
-    });
-    ops.push(DrawOp::Text {
-        x: 386.0,
-        y: (y + 20.0).min(698.0),
-        size_pt: 9.5,
-        bold: true,
-        align: TextAlign::Left,
-        rgb: DARK_INK,
-        text: "TOTAL".into(),
-    });
-    ops.push(DrawOp::Text {
-        x: 566.0,
-        y: (y + 19.0).min(697.0),
-        size_pt: 11.5,
-        bold: true,
-        align: TextAlign::Right,
-        rgb: branding.accent_rgb,
-        text: po.total.to_string(),
-    });
-    if branding.show_signature_line {
-        let sig_y = (y + 52.0).min(716.0);
-        ops.push(DrawOp::Line {
-            x1: 36.0,
-            y1: sig_y + 12.0,
-            x2: 246.0,
-            y2: sig_y + 12.0,
-            rgb: DARK_INK,
-            width_pt: 0.8,
-        });
-        ops.push(DrawOp::Text {
-            x: 36.0,
-            y: sig_y + 16.0,
-            size_pt: 7.5,
-            bold: false,
-            align: TextAlign::Left,
-            rgb: MUTED_INK,
-            text: "Buyer Approval Signature & Date".into(),
-        });
-    }
-    push_branded_footer(&mut ops, branding, None);
-    doc.pages.push(PrintPage { ops });
     doc
 }
 
@@ -1397,75 +1426,91 @@ pub fn build_purchase_order_doc(company_name: &str, po: &PurchaseOrder) -> Print
     build_purchase_order_doc_branded(&branding, po)
 }
 
-/// Builds a branded Customer Statement PrintDoc.
+/// Builds a branded multi-page Customer Statement PrintDoc.
 pub fn build_customer_statement_doc_branded(
     branding: &FormBranding,
     cust: &Customer,
     txns: &[TxnSummary],
 ) -> PrintDoc {
     let mut doc = PrintDoc::new_letter(format!("Statement - {}", cust.name));
-    let mut ops = Vec::new();
     let kind = if branding.statement_title.trim().is_empty() {
         "STATEMENT"
     } else {
         branding.statement_title.trim()
     };
-    let hdr_bottom = push_branded_header(
-        &mut ops,
-        branding,
-        kind,
-        &cust.name,
-        &chrono::Utc::now().date_naive().to_string(),
-        1,
-        1,
-    );
-    let info_y = hdr_bottom.max(106.0);
-    ops.push(DrawOp::Text {
-        x: 36.0,
-        y: info_y,
-        size_pt: 10.5,
-        bold: true,
-        align: TextAlign::Left,
-        rgb: DARK_INK,
-        text: cust.name.clone(),
-    });
-    ops.push(DrawOp::Text {
-        x: 576.0,
-        y: info_y,
-        size_pt: 11.0,
-        bold: true,
-        align: TextAlign::Right,
-        rgb: branding.accent_rgb,
-        text: format!("Open Balance: {}", cust.balance),
-    });
-    let mut y = info_y + 30.0;
-    ops.push(DrawOp::FillRect {
-        x: 36.0,
-        y,
-        w: 540.0,
-        h: 18.0,
-        rgb: branding.band_fill_rgb,
-    });
-    ops.push(DrawOp::Text { x: 44.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "DATE".into() });
-    ops.push(DrawOp::Text { x: 130.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "TRANSACTION #".into() });
-    ops.push(DrawOp::Text { x: 270.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "TERMS".into() });
-    ops.push(DrawOp::Text { x: 470.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Right, rgb: branding.primary_rgb, text: "AMOUNT".into() });
-    ops.push(DrawOp::Text { x: 570.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Right, rgb: branding.primary_rgb, text: "OPEN BAL".into() });
-    y += 20.0;
-    for (idx, t) in txns.iter().take(24).enumerate() {
-        if idx % 2 == 1 {
-            ops.push(DrawOp::FillRect { x: 36.0, y, w: 540.0, h: 17.0, rgb: ALT_ROW_FILL });
+    let today_str = chrono::Local::now().date_naive().to_string();
+    let stmt_ref = if !cust.list_id.trim().is_empty() {
+        format!("STMT-{}", truncate_chars(&cust.list_id, 12))
+    } else {
+        format!("STMT-{today_str}")
+    };
+    let per_page = 24usize;
+    let total_pages = txns.len().max(1).div_ceil(per_page);
+
+    for p_idx in 0..total_pages {
+        let start = p_idx * per_page;
+        let end = (start + per_page).min(txns.len());
+        let is_last = p_idx + 1 == total_pages;
+        let mut ops = Vec::new();
+        let hdr_bottom = push_branded_header(
+            &mut ops,
+            branding,
+            kind,
+            &stmt_ref,
+            &today_str,
+            p_idx + 1,
+            total_pages,
+        );
+        let info_y = hdr_bottom.max(106.0);
+        ops.push(DrawOp::Text {
+            x: 36.0,
+            y: info_y,
+            size_pt: 10.5,
+            bold: true,
+            align: TextAlign::Left,
+            rgb: DARK_INK,
+            text: truncate_chars(&cust.name, 42),
+        });
+        ops.push(DrawOp::Text {
+            x: 576.0,
+            y: info_y,
+            size_pt: 11.0,
+            bold: true,
+            align: TextAlign::Right,
+            rgb: branding.accent_rgb,
+            text: format!("Open Balance: {}", cust.balance),
+        });
+        let mut y = info_y + 30.0;
+        ops.push(DrawOp::FillRect {
+            x: 36.0,
+            y,
+            w: 540.0,
+            h: 18.0,
+            rgb: branding.band_fill_rgb,
+        });
+        ops.push(DrawOp::Text { x: 44.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "DATE".into() });
+        ops.push(DrawOp::Text { x: 130.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "TRANSACTION #".into() });
+        ops.push(DrawOp::Text { x: 270.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "TERMS".into() });
+        ops.push(DrawOp::Text { x: 470.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Right, rgb: branding.primary_rgb, text: "AMOUNT".into() });
+        ops.push(DrawOp::Text { x: 570.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Right, rgb: branding.primary_rgb, text: "OPEN BAL".into() });
+        y += 20.0;
+        for (idx, t) in txns[start..end].iter().enumerate() {
+            if idx % 2 == 1 {
+                ops.push(DrawOp::FillRect { x: 36.0, y, w: 540.0, h: 17.0, rgb: ALT_ROW_FILL });
+            }
+            ops.push(DrawOp::Text { x: 44.0, y: y + 4.0, size_pt: 8.5, bold: false, align: TextAlign::Left, rgb: DARK_INK, text: t.txn_date.to_string() });
+            ops.push(DrawOp::Text { x: 130.0, y: y + 4.0, size_pt: 8.5, bold: true, align: TextAlign::Left, rgb: DARK_INK, text: truncate_chars(&t.ref_number, 22) });
+            ops.push(DrawOp::Text { x: 270.0, y: y + 4.0, size_pt: 8.5, bold: false, align: TextAlign::Left, rgb: MUTED_INK, text: truncate_chars(&t.terms_name, 18) });
+            ops.push(DrawOp::Text { x: 470.0, y: y + 4.0, size_pt: 8.5, bold: false, align: TextAlign::Right, rgb: DARK_INK, text: t.amount.to_string() });
+            ops.push(DrawOp::Text { x: 570.0, y: y + 4.0, size_pt: 8.5, bold: true, align: TextAlign::Right, rgb: DARK_INK, text: t.open_balance.to_string() });
+            y += 17.0;
         }
-        ops.push(DrawOp::Text { x: 44.0, y: y + 4.0, size_pt: 8.5, bold: false, align: TextAlign::Left, rgb: DARK_INK, text: t.txn_date.to_string() });
-        ops.push(DrawOp::Text { x: 130.0, y: y + 4.0, size_pt: 8.5, bold: true, align: TextAlign::Left, rgb: DARK_INK, text: t.ref_number.clone() });
-        ops.push(DrawOp::Text { x: 270.0, y: y + 4.0, size_pt: 8.5, bold: false, align: TextAlign::Left, rgb: MUTED_INK, text: t.terms_name.clone() });
-        ops.push(DrawOp::Text { x: 470.0, y: y + 4.0, size_pt: 8.5, bold: false, align: TextAlign::Right, rgb: DARK_INK, text: t.amount.to_string() });
-        ops.push(DrawOp::Text { x: 570.0, y: y + 4.0, size_pt: 8.5, bold: true, align: TextAlign::Right, rgb: DARK_INK, text: t.open_balance.to_string() });
-        y += 17.0;
+        if is_last {
+            push_remit_and_signature(&mut ops, branding, (y + 16.0).min(620.0), "STATEMENT", &cust.name, cust.balance);
+        }
+        push_branded_footer(&mut ops, branding, None);
+        doc.pages.push(PrintPage { ops });
     }
-    push_remit_and_signature(&mut ops, branding, y + 16.0, "STATEMENT", &cust.name, cust.balance);
-    push_branded_footer(&mut ops, branding, None);
-    doc.pages.push(PrintPage { ops });
     doc
 }
 
@@ -1481,11 +1526,13 @@ pub fn build_customer_statement_doc(
 /// Builds a branded multi-page vector PrintDoc for any QuickBooks ReportTable.
 pub fn build_report_doc_branded(branding: &FormBranding, report: &ReportTable) -> PrintDoc {
     let mut doc = PrintDoc::new_letter(report.title.clone());
-    let rows_per_page = 32usize;
+    // Reserve conservative vertical budget so every row fits above footer y=736 even with tall logos
+    let rows_per_page = 30usize;
     let total_pages = report.rows.len().max(1).div_ceil(rows_per_page);
     let col_count = report.columns.len().max(1);
     let total_weight: f32 = report.columns.iter().map(|c| c.width_weight.max(0.2)).sum::<f32>().max(1.0);
     let usable_w = 540.0_f32;
+    let report_date = chrono::Local::now().date_naive().to_string();
 
     let mut col_x = Vec::with_capacity(col_count);
     let mut col_w = Vec::with_capacity(col_count);
@@ -1505,8 +1552,8 @@ pub fn build_report_doc_branded(branding: &FormBranding, report: &ReportTable) -
             &mut ops,
             branding,
             "REPORT",
-            &report.qb_id,
-            &report.subtitle,
+            &format!("P{}/{}", p_idx + 1, total_pages),
+            &report_date,
             p_idx + 1,
             total_pages,
         );
@@ -1614,7 +1661,7 @@ pub fn build_report_doc(company_name: &str, report: &ReportTable) -> PrintDoc {
     build_report_doc_branded(&branding, report)
 }
 
-/// Builds a branded Wholesale Pick List / Packing Slip PrintDoc from a Sales Order.
+/// Builds a branded multi-page Wholesale Pick List / Packing Slip PrintDoc from a Sales Order.
 pub fn build_pick_list_doc_branded(
     branding: &FormBranding,
     so: &SalesOrder,
@@ -1626,7 +1673,6 @@ pub fn build_pick_list_doc_branded(
         format!("Pick List SO #{}", so.header.ref_number)
     };
     let mut doc = PrintDoc::new_letter(title);
-    let mut ops = Vec::new();
     let kind = if hide_prices {
         "PACKING SLIP"
     } else if branding.pick_list_title.trim().is_empty() {
@@ -1634,55 +1680,69 @@ pub fn build_pick_list_doc_branded(
     } else {
         branding.pick_list_title.trim()
     };
-    let hdr_bottom = push_branded_header(
-        &mut ops,
-        branding,
-        kind,
-        &so.header.ref_number,
-        &so.header.txn_date.to_string(),
-        1,
-        1,
-    );
-    let ship_y = hdr_bottom.max(102.0);
-    ops.push(DrawOp::Text {
-        x: 36.0,
-        y: ship_y,
-        size_pt: 10.0,
-        bold: true,
-        align: TextAlign::Left,
-        rgb: DARK_INK,
-        text: format!("Ship To: {}  |  Ship Via: {}  |  PO #: {}", so.header.entity_name, so.header.ship_via, so.header.po_number),
-    });
+    let per_page = 30usize;
+    let total_pages = so.lines.len().max(1).div_ceil(per_page);
 
-    let mut y = ship_y + 22.0;
-    ops.push(DrawOp::FillRect { x: 36.0, y, w: 540.0, h: 19.0, rgb: branding.band_fill_rgb });
-    ops.push(DrawOp::Text { x: 42.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "PICKED".into() });
-    ops.push(DrawOp::Text { x: 88.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "ORD QTY".into() });
-    ops.push(DrawOp::Text { x: 145.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "U/M".into() });
-    ops.push(DrawOp::Text { x: 185.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "ITEM / DESCRIPTION".into() });
-    ops.push(DrawOp::Text { x: 440.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "SITE / LOT".into() });
-    if !hide_prices {
-        ops.push(DrawOp::Text { x: 570.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Right, rgb: branding.primary_rgb, text: "AMOUNT".into() });
-    }
-    y += 22.0;
+    for p_idx in 0..total_pages {
+        let start = p_idx * per_page;
+        let end = (start + per_page).min(so.lines.len());
+        let mut ops = Vec::new();
+        let hdr_bottom = push_branded_header(
+            &mut ops,
+            branding,
+            kind,
+            &so.header.ref_number,
+            &so.header.txn_date.to_string(),
+            p_idx + 1,
+            total_pages,
+        );
+        let ship_y = hdr_bottom.max(102.0);
+        ops.push(DrawOp::Text {
+            x: 36.0,
+            y: ship_y,
+            size_pt: 10.0,
+            bold: true,
+            align: TextAlign::Left,
+            rgb: DARK_INK,
+            text: truncate_chars(
+                &format!(
+                    "Ship To: {}  |  Ship Via: {}  |  PO #: {}",
+                    so.header.entity_name, so.header.ship_via, so.header.po_number
+                ),
+                82,
+            ),
+        });
 
-    for (idx, ln) in so.lines.iter().take(26).enumerate() {
-        if idx % 2 == 1 {
-            ops.push(DrawOp::FillRect { x: 36.0, y, w: 540.0, h: 17.0, rgb: ALT_ROW_FILL });
-        }
-        ops.push(DrawOp::StrokeRect { x: 46.0, y: y + 3.0, w: 10.0, h: 10.0, rgb: DARK_INK, width_pt: 0.8 });
-        ops.push(DrawOp::Text { x: 88.0, y: y + 4.0, size_pt: 8.5, bold: true, align: TextAlign::Left, rgb: DARK_INK, text: format!("{:.2}", ln.qty_millis as f64 / 1000.0) });
-        ops.push(DrawOp::Text { x: 145.0, y: y + 4.0, size_pt: 8.5, bold: false, align: TextAlign::Left, rgb: DARK_INK, text: ln.uom.clone() });
-        ops.push(DrawOp::Text { x: 185.0, y: y + 4.0, size_pt: 8.5, bold: false, align: TextAlign::Left, rgb: DARK_INK, text: truncate_chars(&format!("{} - {}", ln.item_name, ln.description), 40) });
-        let site_lot = if ln.lot_number.is_empty() { ln.site_name.clone() } else { format!("{} ({})", ln.site_name, ln.lot_number) };
-        ops.push(DrawOp::Text { x: 440.0, y: y + 4.0, size_pt: 8.0, bold: false, align: TextAlign::Left, rgb: MUTED_INK, text: truncate_chars(&site_lot, 18) });
+        let mut y = ship_y + 22.0;
+        ops.push(DrawOp::FillRect { x: 36.0, y, w: 540.0, h: 19.0, rgb: branding.band_fill_rgb });
+        ops.push(DrawOp::Text { x: 42.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "PICKED".into() });
+        ops.push(DrawOp::Text { x: 88.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "ORD QTY".into() });
+        ops.push(DrawOp::Text { x: 145.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "U/M".into() });
+        ops.push(DrawOp::Text { x: 185.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "ITEM / DESCRIPTION".into() });
+        ops.push(DrawOp::Text { x: 440.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "SITE / LOT".into() });
         if !hide_prices {
-            ops.push(DrawOp::Text { x: 570.0, y: y + 4.0, size_pt: 8.5, bold: false, align: TextAlign::Right, rgb: DARK_INK, text: ln.amount.to_string() });
+            ops.push(DrawOp::Text { x: 570.0, y: y + 5.0, size_pt: 8.0, bold: true, align: TextAlign::Right, rgb: branding.primary_rgb, text: "AMOUNT".into() });
         }
-        y += 17.5;
+        y += 22.0;
+
+        for (idx, ln) in so.lines[start..end].iter().enumerate() {
+            if idx % 2 == 1 {
+                ops.push(DrawOp::FillRect { x: 36.0, y, w: 540.0, h: 17.0, rgb: ALT_ROW_FILL });
+            }
+            ops.push(DrawOp::StrokeRect { x: 46.0, y: y + 3.0, w: 10.0, h: 10.0, rgb: DARK_INK, width_pt: 0.8 });
+            ops.push(DrawOp::Text { x: 88.0, y: y + 4.0, size_pt: 8.5, bold: true, align: TextAlign::Left, rgb: DARK_INK, text: format!("{:.2}", ln.qty_millis as f64 / 1000.0) });
+            ops.push(DrawOp::Text { x: 145.0, y: y + 4.0, size_pt: 8.5, bold: false, align: TextAlign::Left, rgb: DARK_INK, text: truncate_chars(&ln.uom, 8) });
+            ops.push(DrawOp::Text { x: 185.0, y: y + 4.0, size_pt: 8.5, bold: false, align: TextAlign::Left, rgb: DARK_INK, text: truncate_chars(&format!("{} - {}", ln.item_name, ln.description), 40) });
+            let site_lot = if ln.lot_number.is_empty() { ln.site_name.clone() } else { format!("{} ({})", ln.site_name, ln.lot_number) };
+            ops.push(DrawOp::Text { x: 440.0, y: y + 4.0, size_pt: 8.0, bold: false, align: TextAlign::Left, rgb: MUTED_INK, text: truncate_chars(&site_lot, 18) });
+            if !hide_prices {
+                ops.push(DrawOp::Text { x: 570.0, y: y + 4.0, size_pt: 8.5, bold: false, align: TextAlign::Right, rgb: DARK_INK, text: ln.amount.to_string() });
+            }
+            y += 17.5;
+        }
+        push_branded_footer(&mut ops, branding, None);
+        doc.pages.push(PrintPage { ops });
     }
-    push_branded_footer(&mut ops, branding, None);
-    doc.pages.push(PrintPage { ops });
     doc
 }
 
@@ -1691,68 +1751,168 @@ pub fn build_pick_list_doc(company_name: &str, so: &SalesOrder, hide_prices: boo
     build_pick_list_doc_branded(&branding, so, hide_prices)
 }
 
-/// Builds a branded printable Voucher Check PrintDoc (check face + remittance stub).
+fn number_to_check_words(mut n: u64) -> String {
+    if n == 0 {
+        return "ZERO".into();
+    }
+    const ONES: &[&str] = &[
+        "", "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE",
+        "TEN", "ELEVEN", "TWELVE", "THIRTEEN", "FOURTEEN", "FIFTEEN", "SIXTEEN",
+        "SEVENTEEN", "EIGHTEEN", "NINETEEN",
+    ];
+    const TENS: &[&str] = &[
+        "", "", "TWENTY", "THIRTY", "FORTY", "FIFTY", "SIXTY", "SEVENTY", "EIGHTY", "NINETY",
+    ];
+    const SCALES: &[&str] = &["", "THOUSAND", "MILLION", "BILLION", "TRILLION"];
+
+    fn chunk_words(v: u64) -> String {
+        let mut parts = Vec::new();
+        let h = (v / 100) as usize;
+        let rem = (v % 100) as usize;
+        if h > 0 {
+            parts.push(format!("{} HUNDRED", ONES[h]));
+        }
+        if rem >= 20 {
+            let t = rem / 10;
+            let o = rem % 10;
+            if o > 0 {
+                parts.push(format!("{}-{}", TENS[t], ONES[o]));
+            } else {
+                parts.push(TENS[t].to_string());
+            }
+        } else if rem > 0 {
+            parts.push(ONES[rem].to_string());
+        }
+        parts.join(" ")
+    }
+
+    let mut groups = Vec::new();
+    let mut scale_idx = 0usize;
+    while n > 0 {
+        let c = n % 1000;
+        if c > 0 {
+            let mut w = chunk_words(c);
+            if scale_idx < SCALES.len() && !SCALES[scale_idx].is_empty() {
+                w.push(' ');
+                w.push_str(SCALES[scale_idx]);
+            }
+            groups.push(w);
+        }
+        n /= 1000;
+        scale_idx += 1;
+    }
+    groups.reverse();
+    groups.join(" ")
+}
+
+/// Builds a branded printable Voucher Check PrintDoc (check face + paginated remittance stub covering both expense and item lines).
 pub fn build_check_doc_branded(branding: &FormBranding, chk: &CheckTxn) -> PrintDoc {
     let mut doc = PrintDoc::new_letter(format!("Check #{}", chk.header.ref_number));
-    let mut ops = Vec::new();
     let cname = if branding.company_name.trim().is_empty() {
         "My Company LLC"
     } else {
         branding.company_name.trim()
     };
 
-    // Top Check Face (standard 3.5" high = 252pt)
-    ops.push(DrawOp::StrokeRect { x: 36.0, y: 36.0, w: 540.0, h: 240.0, rgb: branding.border_rgb, width_pt: 1.0 });
-    let mut text_x = 52.0_f32;
-    if let Some((lw, lh, img)) = logo_box_size(branding, 64.0) {
-        let lh_fit = lh.min(28.0);
-        let lw_fit = lw * (lh_fit / lh.max(1.0));
-        ops.push(DrawOp::Image {
-            x: 48.0,
-            y: 44.0,
-            w: lw_fit,
-            h: lh_fit,
-            width_px: img.width_px,
-            height_px: img.height_px,
-            rgba: img.rgba.clone(),
-            cache_key: img.cache_key,
-        });
-        text_x = 48.0 + lw_fit + 8.0;
-    }
-    ops.push(DrawOp::Text { x: text_x, y: 46.0, size_pt: 13.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: truncate_chars(cname, 38) });
-    if let Some(addr1) = branding.formatted_address_lines().first() {
-        ops.push(DrawOp::Text { x: text_x, y: 63.0, size_pt: 8.0, bold: false, align: TextAlign::Left, rgb: MUTED_INK, text: truncate_chars(addr1, 44) });
-    }
-    ops.push(DrawOp::Text { x: 560.0, y: 50.0, size_pt: 12.0, bold: true, align: TextAlign::Right, rgb: DARK_INK, text: format!("CHECK NO. {}", chk.header.ref_number) });
-    ops.push(DrawOp::Text { x: 560.0, y: 74.0, size_pt: 9.5, bold: false, align: TextAlign::Right, rgb: DARK_INK, text: format!("DATE: {}", chk.header.txn_date) });
-
-    ops.push(DrawOp::Text { x: 52.0, y: 112.0, size_pt: 9.0, bold: true, align: TextAlign::Left, rgb: MUTED_INK, text: "PAY TO THE ORDER OF:".into() });
-    ops.push(DrawOp::Text { x: 175.0, y: 110.0, size_pt: 11.5, bold: true, align: TextAlign::Left, rgb: DARK_INK, text: chk.payee_name.clone() });
-    ops.push(DrawOp::StrokeRect { x: 448.0, y: 102.0, w: 112.0, h: 24.0, rgb: branding.primary_rgb, width_pt: 1.0 });
-    ops.push(DrawOp::Text { x: 554.0, y: 108.0, size_pt: 11.5, bold: true, align: TextAlign::Right, rgb: branding.primary_rgb, text: chk.total.to_string() });
-
-    let words = format!("*** EXACTLY {} DOLLARS AND {:02}/100 ***", chk.total.cents().abs() / 100, chk.total.cents().abs() % 100);
-    ops.push(DrawOp::Text { x: 52.0, y: 146.0, size_pt: 9.5, bold: true, align: TextAlign::Left, rgb: DARK_INK, text: words });
-    ops.push(DrawOp::Line { x1: 52.0, y1: 162.0, x2: 520.0, y2: 162.0, rgb: branding.border_rgb, width_pt: 0.8 });
-    ops.push(DrawOp::Text { x: 52.0, y: 220.0, size_pt: 9.0, bold: false, align: TextAlign::Left, rgb: MUTED_INK, text: format!("MEMO: {}", chk.header.memo) });
-    ops.push(DrawOp::Line { x1: 350.0, y1: 235.0, x2: 558.0, y2: 235.0, rgb: DARK_INK, width_pt: 0.9 });
-    ops.push(DrawOp::Text { x: 454.0, y: 240.0, size_pt: 7.5, bold: false, align: TextAlign::Center, rgb: MUTED_INK, text: "AUTHORIZED SIGNATURE".into() });
-
-    // Lower Voucher Stub
-    ops.push(DrawOp::Text { x: 36.0, y: 310.0, size_pt: 10.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: format!("REMITTANCE VOUCHER | Check #{} | {}", chk.header.ref_number, chk.payee_name) });
-    let mut y = 334.0;
-    ops.push(DrawOp::FillRect { x: 36.0, y, w: 540.0, h: 18.0, rgb: branding.band_fill_rgb });
-    ops.push(DrawOp::Text { x: 44.0, y: y + 4.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "ACCOUNT / ITEM".into() });
-    ops.push(DrawOp::Text { x: 220.0, y: y + 4.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "MEMO".into() });
-    ops.push(DrawOp::Text { x: 568.0, y: y + 4.0, size_pt: 8.0, bold: true, align: TextAlign::Right, rgb: branding.primary_rgb, text: "AMOUNT".into() });
-    y += 20.0;
+    let mut voucher_rows: Vec<(String, String, Money)> = Vec::new();
     for ex in &chk.expense_lines {
-        ops.push(DrawOp::Text { x: 44.0, y: y + 3.0, size_pt: 8.5, bold: false, align: TextAlign::Left, rgb: DARK_INK, text: ex.account_name.clone() });
-        ops.push(DrawOp::Text { x: 220.0, y: y + 3.0, size_pt: 8.5, bold: false, align: TextAlign::Left, rgb: MUTED_INK, text: ex.memo.clone() });
-        ops.push(DrawOp::Text { x: 568.0, y: y + 3.0, size_pt: 8.5, bold: false, align: TextAlign::Right, rgb: DARK_INK, text: ex.amount.to_string() });
-        y += 17.0;
+        voucher_rows.push((ex.account_name.clone(), ex.memo.clone(), ex.amount));
     }
-    doc.pages.push(PrintPage { ops });
+    for ln in &chk.item_lines {
+        voucher_rows.push((
+            ln.item_name.clone(),
+            if ln.description.is_empty() {
+                format!("{:.2} {}", ln.qty_millis as f64 / 1000.0, ln.uom)
+            } else {
+                ln.description.clone()
+            },
+            ln.amount,
+        ));
+    }
+
+    let first_page_rows = 22usize;
+    let cont_page_rows = 34usize;
+    let mut page_slices: Vec<(usize, usize)> = Vec::new();
+    if voucher_rows.is_empty() {
+        page_slices.push((0, 0));
+    } else {
+        let mut s = 0usize;
+        while s < voucher_rows.len() {
+            let cap = if page_slices.is_empty() { first_page_rows } else { cont_page_rows };
+            let e = (s + cap).min(voucher_rows.len());
+            page_slices.push((s, e));
+            s = e;
+        }
+    }
+
+    let total_abs = chk.total.cents().unsigned_abs();
+    let dollars = total_abs / 100;
+    let cents = total_abs % 100;
+    let words = truncate_chars(
+        &format!("*** {} DOLLARS AND {:02}/100 ***", number_to_check_words(dollars), cents),
+        74,
+    );
+
+    for (p_idx, (start, end)) in page_slices.into_iter().enumerate() {
+        let mut ops = Vec::new();
+        let mut y = if p_idx == 0 {
+            // Top Check Face (standard 3.5" high = 252pt)
+            ops.push(DrawOp::StrokeRect { x: 36.0, y: 36.0, w: 540.0, h: 240.0, rgb: branding.border_rgb, width_pt: 1.0 });
+            let mut text_x = 52.0_f32;
+            if let Some((lw, lh, img)) = logo_box_size(branding, 64.0) {
+                let lh_fit = lh.min(28.0);
+                let lw_fit = lw * (lh_fit / lh.max(1.0));
+                ops.push(DrawOp::Image {
+                    x: 48.0,
+                    y: 44.0,
+                    w: lw_fit,
+                    h: lh_fit,
+                    width_px: img.width_px,
+                    height_px: img.height_px,
+                    rgba: img.rgba.clone(),
+                    cache_key: img.cache_key,
+                });
+                text_x = 48.0 + lw_fit + 8.0;
+            }
+            ops.push(DrawOp::Text { x: text_x, y: 46.0, size_pt: 13.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: truncate_chars(cname, 38) });
+            if let Some(addr1) = branding.formatted_address_lines().first() {
+                ops.push(DrawOp::Text { x: text_x, y: 63.0, size_pt: 8.0, bold: false, align: TextAlign::Left, rgb: MUTED_INK, text: truncate_chars(addr1, 44) });
+            }
+            ops.push(DrawOp::Text { x: 560.0, y: 50.0, size_pt: 12.0, bold: true, align: TextAlign::Right, rgb: DARK_INK, text: format!("CHECK NO. {}", chk.header.ref_number) });
+            ops.push(DrawOp::Text { x: 560.0, y: 74.0, size_pt: 9.5, bold: false, align: TextAlign::Right, rgb: DARK_INK, text: format!("DATE: {}", chk.header.txn_date) });
+
+            ops.push(DrawOp::Text { x: 52.0, y: 112.0, size_pt: 9.0, bold: true, align: TextAlign::Left, rgb: MUTED_INK, text: "PAY TO THE ORDER OF:".into() });
+            ops.push(DrawOp::Text { x: 175.0, y: 110.0, size_pt: 11.5, bold: true, align: TextAlign::Left, rgb: DARK_INK, text: truncate_chars(&chk.payee_name, 34) });
+            ops.push(DrawOp::StrokeRect { x: 444.0, y: 102.0, w: 118.0, h: 24.0, rgb: branding.primary_rgb, width_pt: 1.0 });
+            ops.push(DrawOp::Text { x: 556.0, y: 108.0, size_pt: 11.0, bold: true, align: TextAlign::Right, rgb: branding.primary_rgb, text: chk.total.to_string() });
+
+            ops.push(DrawOp::Text { x: 52.0, y: 146.0, size_pt: 9.0, bold: true, align: TextAlign::Left, rgb: DARK_INK, text: words.clone() });
+            ops.push(DrawOp::Line { x1: 52.0, y1: 162.0, x2: 520.0, y2: 162.0, rgb: branding.border_rgb, width_pt: 0.8 });
+            ops.push(DrawOp::Text { x: 52.0, y: 220.0, size_pt: 9.0, bold: false, align: TextAlign::Left, rgb: MUTED_INK, text: truncate_chars(&format!("MEMO: {}", chk.header.memo), 44) });
+            ops.push(DrawOp::Line { x1: 350.0, y1: 235.0, x2: 558.0, y2: 235.0, rgb: DARK_INK, width_pt: 0.9 });
+            ops.push(DrawOp::Text { x: 454.0, y: 240.0, size_pt: 7.5, bold: false, align: TextAlign::Center, rgb: MUTED_INK, text: "AUTHORIZED SIGNATURE".into() });
+
+            ops.push(DrawOp::Text { x: 36.0, y: 310.0, size_pt: 10.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: truncate_chars(&format!("REMITTANCE VOUCHER | Check #{} | {}", chk.header.ref_number, chk.payee_name), 78) });
+            334.0
+        } else {
+            ops.push(DrawOp::Text { x: 36.0, y: 42.0, size_pt: 10.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: truncate_chars(&format!("REMITTANCE VOUCHER (Cont.) | Check #{} | {}", chk.header.ref_number, chk.payee_name), 78) });
+            64.0
+        };
+
+        ops.push(DrawOp::FillRect { x: 36.0, y, w: 540.0, h: 18.0, rgb: branding.band_fill_rgb });
+        ops.push(DrawOp::Text { x: 44.0, y: y + 4.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "ACCOUNT / ITEM".into() });
+        ops.push(DrawOp::Text { x: 220.0, y: y + 4.0, size_pt: 8.0, bold: true, align: TextAlign::Left, rgb: branding.primary_rgb, text: "MEMO / DESCRIPTION".into() });
+        ops.push(DrawOp::Text { x: 568.0, y: y + 4.0, size_pt: 8.0, bold: true, align: TextAlign::Right, rgb: branding.primary_rgb, text: "AMOUNT".into() });
+        y += 20.0;
+        for (acct, memo, amt) in &voucher_rows[start..end] {
+            ops.push(DrawOp::Text { x: 44.0, y: y + 3.0, size_pt: 8.5, bold: false, align: TextAlign::Left, rgb: DARK_INK, text: truncate_chars(acct, 28) });
+            ops.push(DrawOp::Text { x: 220.0, y: y + 3.0, size_pt: 8.5, bold: false, align: TextAlign::Left, rgb: MUTED_INK, text: truncate_chars(memo, 42) });
+            ops.push(DrawOp::Text { x: 568.0, y: y + 3.0, size_pt: 8.5, bold: false, align: TextAlign::Right, rgb: DARK_INK, text: amt.to_string() });
+            y += 17.0;
+        }
+        push_branded_footer(&mut ops, branding, None);
+        doc.pages.push(PrintPage { ops });
+    }
     doc
 }
 

@@ -36,6 +36,12 @@ impl JournalPosting {
         let mut debits: i64 = 0;
         let mut credits: i64 = 0;
         for ln in &self.lines {
+            if ln.debit.cents() < 0 || ln.credit.cents() < 0 {
+                return Err(CoreError::Validation(format!(
+                    "GL line for account '{}' cannot have negative debit ({}) or credit ({})",
+                    ln.account_id, ln.debit, ln.credit
+                )));
+            }
             debits = debits
                 .checked_add(ln.debit.cents())
                 .ok_or(CoreError::MoneyOverflow)?;
@@ -50,6 +56,24 @@ impl JournalPosting {
     }
 }
 
+fn debit_or_credit(amount: Money, positive_is_debit: bool) -> Result<(Money, Money), CoreError> {
+    let abs = amount
+        .cents()
+        .checked_abs()
+        .map(Money)
+        .ok_or(CoreError::MoneyOverflow)?;
+    let is_debit = if amount.cents() >= 0 {
+        positive_is_debit
+    } else {
+        !positive_is_debit
+    };
+    if is_debit {
+        Ok((abs, Money::ZERO))
+    } else {
+        Ok((Money::ZERO, abs))
+    }
+}
+
 /// Builds balanced double-entry GL lines for an Invoice:
 /// DR Accounts Receivable (total), CR Income per line, CR Sales Tax Payable (tax),
 /// plus DR COGS / CR Inventory Asset for Inventory/Assembly items.
@@ -61,11 +85,32 @@ pub fn post_invoice(
     sales_tax_account_id: &str,
     actor: &str,
 ) -> Result<JournalPosting, CoreError> {
+    post_invoice_with_income_default(
+        seq,
+        inv,
+        items_by_id,
+        ar_account_id,
+        sales_tax_account_id,
+        "acct-sales",
+        actor,
+    )
+}
+
+pub fn post_invoice_with_income_default(
+    seq: u64,
+    inv: &Invoice,
+    items_by_id: &BTreeMap<String, Item>,
+    ar_account_id: &str,
+    sales_tax_account_id: &str,
+    default_income_account_id: &str,
+    actor: &str,
+) -> Result<JournalPosting, CoreError> {
     let mut lines = Vec::new();
+    let (ar_dr, ar_cr) = debit_or_credit(inv.total, true)?;
     lines.push(GlLine {
         account_id: ar_account_id.to_string(),
-        debit: inv.total,
-        credit: Money::ZERO,
+        debit: ar_dr,
+        credit: ar_cr,
         memo: format!("Invoice #{}", inv.header.ref_number),
         entity_id: Some(inv.header.entity_id.clone()),
     });
@@ -78,44 +123,39 @@ pub fn post_invoice(
         let inc_acct = item
             .map(|i| i.income_account_id.as_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("acct-sales");
+            .unwrap_or(default_income_account_id);
 
-        if ln.amount.cents() >= 0 {
-            lines.push(GlLine {
-                account_id: inc_acct.to_string(),
-                debit: Money::ZERO,
-                credit: ln.amount,
-                memo: ln.description.clone(),
-                entity_id: Some(inv.header.entity_id.clone()),
-            });
-        } else {
-            lines.push(GlLine {
-                account_id: inc_acct.to_string(),
-                debit: -ln.amount,
-                credit: Money::ZERO,
-                memo: ln.description.clone(),
-                entity_id: Some(inv.header.entity_id.clone()),
-            });
-        }
+        let (inc_dr, inc_cr) = debit_or_credit(ln.amount, false)?;
+        lines.push(GlLine {
+            account_id: inc_acct.to_string(),
+            debit: inc_dr,
+            credit: inc_cr,
+            memo: ln.description.clone(),
+            entity_id: Some(inv.header.entity_id.clone()),
+        });
 
         if let Some(it) = item {
             if matches!(it.kind, ItemKind::Inventory | ItemKind::InventoryAssembly)
                 && it.purchase_cost.cents() > 0
-                && ln.qty_millis > 0
+                && ln.qty_millis != 0
+                && !it.cogs_account_id.trim().is_empty()
+                && !it.asset_account_id.trim().is_empty()
             {
                 let cogs_amt = it.purchase_cost.mul_qty_millis(ln.qty_millis)?;
-                if cogs_amt.cents() > 0 {
+                if cogs_amt.cents() != 0 {
+                    let (cogs_dr, cogs_cr) = debit_or_credit(cogs_amt, true)?;
+                    let (inv_dr, inv_cr) = debit_or_credit(cogs_amt, false)?;
                     lines.push(GlLine {
                         account_id: it.cogs_account_id.clone(),
-                        debit: cogs_amt,
-                        credit: Money::ZERO,
+                        debit: cogs_dr,
+                        credit: cogs_cr,
                         memo: format!("COGS {}", it.name),
                         entity_id: Some(inv.header.entity_id.clone()),
                     });
                     lines.push(GlLine {
                         account_id: it.asset_account_id.clone(),
-                        debit: Money::ZERO,
-                        credit: cogs_amt,
+                        debit: inv_dr,
+                        credit: inv_cr,
                         memo: format!("Inv Relief {}", it.name),
                         entity_id: Some(inv.header.entity_id.clone()),
                     });
@@ -124,11 +164,12 @@ pub fn post_invoice(
         }
     }
 
-    if inv.tax_amount.cents() > 0 {
+    if inv.tax_amount.cents() != 0 {
+        let (tax_dr, tax_cr) = debit_or_credit(inv.tax_amount, false)?;
         lines.push(GlLine {
             account_id: sales_tax_account_id.to_string(),
-            debit: Money::ZERO,
-            credit: inv.tax_amount,
+            debit: tax_dr,
+            credit: tax_cr,
             memo: format!("Sales Tax Inv #{}", inv.header.ref_number),
             entity_id: Some(inv.header.entity_id.clone()),
         });
@@ -153,6 +194,8 @@ pub fn post_receive_payment(
     ar_account_id: &str,
     actor: &str,
 ) -> Result<JournalPosting, CoreError> {
+    let (dep_dr, dep_cr) = debit_or_credit(pmt.total_amount, true)?;
+    let (ar_dr, ar_cr) = debit_or_credit(pmt.total_amount, false)?;
     let posting = JournalPosting {
         seq,
         txn_id: pmt.header.txn_id.clone(),
@@ -163,15 +206,15 @@ pub fn post_receive_payment(
         lines: vec![
             GlLine {
                 account_id: pmt.deposit_to_account_id.clone(),
-                debit: pmt.total_amount,
-                credit: Money::ZERO,
+                debit: dep_dr,
+                credit: dep_cr,
                 memo: format!("Payment {}", pmt.header.ref_number),
                 entity_id: Some(pmt.header.entity_id.clone()),
             },
             GlLine {
                 account_id: ar_account_id.to_string(),
-                debit: Money::ZERO,
-                credit: pmt.total_amount,
+                debit: ar_dr,
+                credit: ar_cr,
                 memo: format!("AR Payment {}", pmt.header.entity_name),
                 entity_id: Some(pmt.header.entity_id.clone()),
             },
@@ -230,18 +273,20 @@ pub fn post_bill(
             })
             .filter(|s| !s.is_empty())
             .unwrap_or(default_expense_account_id);
+        let (dr, cr) = debit_or_credit(ln.amount, true)?;
         lines.push(GlLine {
             account_id: target_acct.to_string(),
-            debit: ln.amount,
-            credit: Money::ZERO,
+            debit: dr,
+            credit: cr,
             memo: ln.description.clone(),
             entity_id: Some(bill.header.entity_id.clone()),
         });
     }
+    let (ap_dr, ap_cr) = debit_or_credit(bill.total, false)?;
     lines.push(GlLine {
         account_id: bill.ap_account_id.clone(),
-        debit: Money::ZERO,
-        credit: bill.total,
+        debit: ap_dr,
+        credit: ap_cr,
         memo: format!("Bill {}", bill.header.ref_number),
         entity_id: Some(bill.header.entity_id.clone()),
     });
@@ -264,6 +309,8 @@ pub fn post_bill_payment(
     ap_account_id: &str,
     actor: &str,
 ) -> Result<JournalPosting, CoreError> {
+    let (ap_dr, ap_cr) = debit_or_credit(pmt.total_amount, true)?;
+    let (bank_dr, bank_cr) = debit_or_credit(pmt.total_amount, false)?;
     let posting = JournalPosting {
         seq,
         txn_id: pmt.header.txn_id.clone(),
@@ -274,15 +321,15 @@ pub fn post_bill_payment(
         lines: vec![
             GlLine {
                 account_id: ap_account_id.to_string(),
-                debit: pmt.total_amount,
-                credit: Money::ZERO,
+                debit: ap_dr,
+                credit: ap_cr,
                 memo: format!("Bill Payment {}", pmt.header.ref_number),
                 entity_id: Some(pmt.header.entity_id.clone()),
             },
             GlLine {
                 account_id: pmt.pay_from_account_id.clone(),
-                debit: Money::ZERO,
-                credit: pmt.total_amount,
+                debit: bank_dr,
+                credit: bank_cr,
                 memo: format!("Pay Bills {}", pmt.header.entity_name),
                 entity_id: Some(pmt.header.entity_id.clone()),
             },
@@ -341,18 +388,20 @@ pub fn post_check(
             })
             .filter(|s| !s.is_empty())
             .unwrap_or(default_expense_account_id);
+        let (dr, cr) = debit_or_credit(ln.amount, true)?;
         lines.push(GlLine {
             account_id: target_acct.to_string(),
-            debit: ln.amount,
-            credit: Money::ZERO,
+            debit: dr,
+            credit: cr,
             memo: ln.description.clone(),
             entity_id: Some(chk.header.entity_id.clone()),
         });
     }
+    let (bank_dr, bank_cr) = debit_or_credit(chk.total, false)?;
     lines.push(GlLine {
         account_id: chk.bank_account_id.clone(),
-        debit: Money::ZERO,
-        credit: chk.total,
+        debit: bank_dr,
+        credit: bank_cr,
         memo: format!("Check #{} ({})", chk.header.ref_number, chk.payee_name),
         entity_id: Some(chk.header.entity_id.clone()),
     });
@@ -371,10 +420,11 @@ pub fn post_check(
 
 pub fn post_deposit(seq: u64, dep: &DepositTxn, actor: &str) -> Result<JournalPosting, CoreError> {
     let mut lines = Vec::new();
+    let (dep_dr, dep_cr) = debit_or_credit(dep.total, true)?;
     lines.push(GlLine {
         account_id: dep.deposit_to_account_id.clone(),
-        debit: dep.total,
-        credit: Money::ZERO,
+        debit: dep_dr,
+        credit: dep_cr,
         memo: if dep.header.memo.is_empty() {
             format!("Deposit {}", dep.header.ref_number)
         } else {
@@ -418,7 +468,12 @@ pub fn post_inventory_adjustment(
     inv_asset_account_id: &str,
     actor: &str,
 ) -> Result<JournalPosting, CoreError> {
-    let amt = Money(adj.value_change.cents().abs());
+    let amt = adj
+        .value_change
+        .cents()
+        .checked_abs()
+        .map(Money)
+        .ok_or(CoreError::MoneyOverflow)?;
     let (asset_dr, asset_cr, adj_dr, adj_cr) = if adj.value_change.cents() >= 0 {
         (amt, Money::ZERO, Money::ZERO, amt)
     } else {
@@ -485,19 +540,49 @@ pub fn post_journal_entry(seq: u64, je: &JournalEntry, actor: &str) -> Result<Jo
 }
 
 /// Applies a validated JournalPosting delta onto account balances respecting normal balance side.
+/// Fails atomically without mutating any account if any GL line targets an empty or missing account ID.
 pub fn apply_posting_to_accounts(
     accounts: &mut BTreeMap<String, Account>,
     posting: &JournalPosting,
 ) -> Result<(), CoreError> {
     posting.validate_balanced()?;
+    let mut updates: Vec<(String, Money)> = Vec::with_capacity(posting.lines.len());
+    let mut running: BTreeMap<String, i64> = BTreeMap::new();
     for ln in &posting.lines {
-        if let Some(acct) = accounts.get_mut(&ln.account_id) {
-            let delta = if acct.account_type.is_debit_normal() {
-                ln.debit.cents() - ln.credit.cents()
-            } else {
-                ln.credit.cents() - ln.debit.cents()
-            };
-            acct.balance = Money(acct.balance.cents() + delta);
+        if ln.account_id.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "GL posting line has an empty account_id".into(),
+            ));
+        }
+        let acct = accounts.get(&ln.account_id).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "GL account '{}' does not exist in Chart of Accounts",
+                ln.account_id
+            ))
+        })?;
+        let cur = *running
+            .entry(ln.account_id.clone())
+            .or_insert_with(|| acct.balance.cents());
+        let delta = if acct.account_type.is_debit_normal() {
+            ln.debit
+                .cents()
+                .checked_sub(ln.credit.cents())
+                .ok_or(CoreError::MoneyOverflow)?
+        } else {
+            ln.credit
+                .cents()
+                .checked_sub(ln.debit.cents())
+                .ok_or(CoreError::MoneyOverflow)?
+        };
+        let next = cur.checked_add(delta).ok_or(CoreError::MoneyOverflow)?;
+        running.insert(ln.account_id.clone(), next);
+    }
+    for (aid, cents) in running {
+        updates.push((aid, Money(cents)));
+    }
+    for (aid, next_bal) in updates {
+        if let Some(acct) = accounts.get_mut(&aid) {
+            acct.balance = next_bal;
         }
     }
     Ok(())

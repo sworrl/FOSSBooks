@@ -608,7 +608,10 @@ pub fn render_server_audit(
                             row.col(|ui| { ui.label(&a.actor); });
                             row.col(|ui| { ui.label(&a.action); });
                             row.col(|ui| { ui.monospace(&a.entity_ref); });
-                            row.col(|ui| { ui.monospace(&a.entry_hash[..a.entry_hash.len().min(28)]); });
+                            row.col(|ui| {
+                                let trunc: String = a.entry_hash.chars().take(28).collect();
+                                ui.monospace(trunc);
+                            });
                         });
                     }
                 });

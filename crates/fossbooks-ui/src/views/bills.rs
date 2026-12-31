@@ -1,4 +1,4 @@
-use crate::client::{AppSnapshot, BackendBridge};
+use crate::client::{AppSnapshot, BackendBridge, TXNS_PAGE, VENDORS_PAGE};
 use crate::icons::{paint_icon, QbIcon};
 use crate::theme::QbPalette;
 use chrono::{Duration, Utc};
@@ -197,7 +197,7 @@ pub fn render_bills(
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Refresh Bills").clicked() {
-                        bridge.send(RpcRequest::ListBills(Default::default()));
+                        bridge.send(RpcRequest::ListBills(TXNS_PAGE));
                     }
                     let open_cnt = snap.bills.iter().filter(|b| b.balance_remaining.cents() > 0).count();
                     ui.label(RichText::new(format!("{open_cnt} unpaid bill(s)")).small().color(pal.text_muted));
@@ -475,8 +475,8 @@ fn render_enter_bills(
                                     source_po_id: state.source_po_id.clone(),
                                 };
                                 bridge.send(RpcRequest::PostBill(bill));
-                                bridge.send(RpcRequest::ListBills(Default::default()));
-                                bridge.send(RpcRequest::ListVendors(Default::default()));
+                                bridge.send(RpcRequest::ListBills(TXNS_PAGE));
+                                bridge.send(RpcRequest::ListVendors(VENDORS_PAGE));
                                 bridge.send(RpcRequest::ListAccounts);
                             }
                         });
@@ -559,10 +559,21 @@ fn render_pay_bills(
                                             });
                                         });
                                         row.col(|ui| {
-                                            let slot = state.selected_bills.entry(tid.clone()).or_default();
-                                            let r = ui.add(egui::TextEdit::singleline(slot).desired_width(95.0));
-                                            if r.changed() && slot.trim().is_empty() {
-                                                state.selected_bills.remove(tid);
+                                            if let Some(slot) = state.selected_bills.get_mut(tid) {
+                                                let r = ui.add(egui::TextEdit::singleline(slot).desired_width(95.0));
+                                                if r.changed() && slot.trim().is_empty() {
+                                                    state.selected_bills.remove(tid);
+                                                }
+                                            } else {
+                                                let mut tmp = String::new();
+                                                let r = ui.add(
+                                                    egui::TextEdit::singleline(&mut tmp)
+                                                        .hint_text("0.00")
+                                                        .desired_width(95.0),
+                                                );
+                                                if r.changed() && !tmp.trim().is_empty() {
+                                                    state.selected_bills.insert(tid.clone(), tmp);
+                                                }
                                             }
                                         });
                                     });
@@ -678,8 +689,8 @@ fn render_pay_bills(
                                 applied,
                             };
                             bridge.send(RpcRequest::PayBills(bp));
-                            bridge.send(RpcRequest::ListBills(Default::default()));
-                            bridge.send(RpcRequest::ListVendors(Default::default()));
+                            bridge.send(RpcRequest::ListBills(TXNS_PAGE));
+                            bridge.send(RpcRequest::ListVendors(VENDORS_PAGE));
                             bridge.send(RpcRequest::ListAccounts);
                             state.selected_bills.clear();
                         }
